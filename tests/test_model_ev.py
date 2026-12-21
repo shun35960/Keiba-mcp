@@ -43,6 +43,60 @@ def _write_sample_predictions(pred_dir: Path, date_str: str = "2026-12-20") -> N
     )
 
 
+def _write_d_predictions(
+    pred_dir: Path,
+    date_str: str = "2026-12-21",
+    *,
+    race_num: int = 11,
+    probs: list[float] | None = None,
+    d_places: list[float | str] | None = None,
+    raw_places: list[float | str] | None = None,
+    rank_places: list[int] | None = None,
+) -> None:
+    """新形式（p_place_raw 列あり、p_place=校正済みD）の合成予測 CSV を書く。"""
+    pred_dir.mkdir(parents=True, exist_ok=True)
+    if probs is None:
+        probs = [0.35, 0.20, 0.15, 0.10, 0.08, 0.06, 0.04, 0.02]
+    if d_places is None:
+        # 合計 3.0000（8頭立て k=3）。馬番1の PL 複勝（0.795007）と明確に異なる D 値
+        d_places = [0.6400, 0.5600, 0.4900, 0.3900, 0.3300, 0.2700, 0.2000, 0.1200]
+    if raw_places is None:
+        # 未校正の生値（合計 2.25 ≠ k）
+        raw_places = [0.42, 0.40, 0.38, 0.31, 0.27, 0.22, 0.16, 0.09]
+    n = len(probs)
+    if rank_places is None:
+        rank_places = list(range(1, n + 1))
+
+    lines = [
+        "race_id,date,course,R,hasso_jikoku,surface,kyori,shusso_tosu,umaban,bamei,horse,"
+        "p_win,p_place,p_place_raw,rank_win,rank_place,data_kubun,bataiju_missing,baba_missing"
+    ]
+    ymd = date_str.replace("-", "")
+    r2 = f"{race_num:02d}"
+    for i, (pw, pp, pr, rp) in enumerate(zip(probs, d_places, raw_places, rank_places), start=1):
+        lines.append(
+            f"{ymd}09{r2},{ymd},阪神,{race_num},1540,芝,1600,{n},{i},Dテスト馬{i},202420000{i},"
+            f"{pw},{pp},{pr},{i},{rp},2,0,0"
+        )
+    (pred_dir / f"{date_str}_predictions.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (pred_dir / f"{date_str}_run.json").write_text(
+        json.dumps({"model_version": "v2.3", "status": "ok"}), encoding="utf-8"
+    )
+
+
+def _make_service(base_dir: Path, pred_dir: Path) -> KeibaService:
+    base_dir.mkdir(parents=True, exist_ok=True)
+    cfg = make_config(base_dir)
+    return KeibaService(
+        config=cfg,
+        data=DummyDataSource(instant_results=True, clock=Clock(SAT_MORNING)),
+        voter=DryRunVoter(),
+        db=Database(cfg.db_path),
+        clock=Clock(SAT_MORNING),
+        model_predictions=ModelPredictionSource(pred_dir),
+    )
+
+
 # ------------------------------------------------------------------
 # 1. Plackett-Luce 厳密計算・手計算検証・数学的性質
 # ------------------------------------------------------------------
@@ -359,3 +413,345 @@ async def test_mcp_model_predictions_and_bet_ev_end_to_end(tmp_path):
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
+
+
+# ------------------------------------------------------------------
+# 3. 複勝率 D 対応（新旧CSV判定・D採用4条件・PLフォールバック・ワイド過大注記・発売なし）
+# ------------------------------------------------------------------
+
+
+def test_model_predictions_distinguishes_d_format_and_legacy_format(tmp_path):
+    # 1. 新形式 CSV（p_place_raw 列あり）
+    d_dir = tmp_path / "d_out"
+    _write_d_predictions(d_dir, "2026-12-21", rank_places=[2, 1, 3, 4, 5, 6, 7, 8])
+    d_src = ModelPredictionSource(d_dir)
+    d_res = d_src.get_race_predictions("20261221-HANSHIN-11")
+    assert d_res["available"] is True
+    assert d_res["place_probability_format"] == "D"
+    assert d_res["horses"][0]["p_place"] == pytest.approx(0.64)
+    assert d_res["horses"][0]["p_place_raw"] == pytest.approx(0.42)
+    assert d_res["horses"][0]["rank_place"] == 2  # CSV の rank_place をそのまま返す
+    assert d_res["horses"][1]["rank_place"] == 1
+    assert "校正済みD" in d_res["note"]
+    assert "p_place_raw" in d_res["note"] and "未校正" in d_res["note"]
+
+    # 1b. ヘッダに p_place_raw 列があるが行の値が空でも D 形式と判定される（ヘッダ基準）
+    d_blank_raw_dir = tmp_path / "d_blank_raw"
+    _write_d_predictions(d_blank_raw_dir, "2026-12-21", raw_places=[""] * 8)
+    d_blank_res = ModelPredictionSource(d_blank_raw_dir).get_race_predictions("20261221-HANSHIN-11")
+    assert d_blank_res["place_probability_format"] == "D"
+    assert all(h["p_place_raw"] is None for h in d_blank_res["horses"])
+
+    # 2. 旧形式 CSV（p_place_raw 列なし）
+    legacy_dir = tmp_path / "legacy_out"
+    _write_sample_predictions(legacy_dir, "2026-12-20")
+    legacy_res = ModelPredictionSource(legacy_dir).get_race_predictions("20261220-HANSHIN-11")
+    assert legacy_res["available"] is True
+    assert legacy_res["place_probability_format"] == "legacy_raw"
+    assert all("p_place_raw" in h and h["p_place_raw"] is None for h in legacy_res["horses"])
+    assert legacy_res["horses"][0]["p_place"] == pytest.approx(0.55)
+    assert "未校正" in legacy_res["note"]
+    assert "PLフォールバック" in legacy_res["note"]
+
+
+def test_place_ev_uses_d_when_all_four_conditions_hold(tmp_path):
+    pred_dir = tmp_path / "d_out"
+    _write_d_predictions(pred_dir, "2026-12-21")
+    svc = _make_service(tmp_path, pred_dir)
+    try:
+        # 8頭・D合計=3.0・取消なし: 馬番1の D=0.64 vs PL=0.795007（数字で明確に異なる）
+        probs = {1: 0.35, 2: 0.20, 3: 0.15, 4: 0.10, 5: 0.08, 6: 0.06, 7: 0.04, 8: 0.02}
+        pl_p1 = pl_place_probabilities(probs, top_k=3)[1]
+        assert abs(pl_p1 - 0.64) > 0.10  # PL (0.795007) と D (0.64) は明確に異なる
+
+        ev = svc.get_bet_ev("20261221-HANSHIN-11", "place", [1], odds=1.5, odds_max=1.8)
+        assert ev["available"] is True
+        assert ev["sold"] is True
+        assert ev["place_probability_format"] == "D"
+        assert ev["probability_source"] == "model_D"
+        assert ev["probability_source_reason"] == "d_format_csv"
+        assert ev["method"] == "model_place_D_from_csv"
+        assert ev["hit_prob"] == pytest.approx(0.64, abs=1e-6)
+        assert ev["hit_prob"] != pytest.approx(pl_p1, abs=1e-3)
+        assert ev["breakeven_odds"] == pytest.approx(round(1.0 / 0.64, 3), abs=1e-6)
+        assert ev["expected_value"] == pytest.approx(round(0.64 * 1.5, 4), abs=1e-6)
+        assert ev["expected_value_max"] == pytest.approx(round(0.64 * 1.8, 4), abs=1e-6)
+        assert ev["positive_ev"] is False  # 0.64 * 1.5 = 0.96 < 1.0（PL なら 1.1925 > 1.0 になる差）
+        assert ev["selected_horses"][0]["p_place_raw"] == pytest.approx(0.42)
+        assert "校正済み D 値" in ev["note"]
+
+        # CSV に存在しない馬番を scratched_horses に渡しても取消扱いせず D を維持（現行挙動維持）
+        ev_ghost = svc.get_bet_ev("20261221-HANSHIN-11", "place", [1], scratched_horses=[99])
+        assert ev_ghost["scratched_excluded"] == []
+        assert ev_ghost["probability_source"] == "model_D"
+        assert ev_ghost["probability_source_reason"] == "d_format_csv"
+        assert ev_ghost["hit_prob"] == pytest.approx(0.64, abs=1e-6)
+    finally:
+        svc.db.close()
+
+
+def test_place_ev_d_zero_probability_note_does_not_blame_p_win():
+    win_probs = {i: 1 / 8 for i in range(1, 9)}
+    place_probs = {1: 0.0, 2: 0.5, 3: 0.5, 4: 0.5, 5: 0.5, 6: 0.5, 7: 0.3, 8: 0.2}
+    res = evaluate_bet_ev(
+        win_probs=win_probs,
+        bet_type="place",
+        horses=[1],
+        odds=2.0,
+        place_probs=place_probs,
+        place_prob_format="D",
+    )
+    assert res["probability_source"] == "model_D"
+    assert res["hit_prob"] == 0.0
+    assert res["breakeven_odds"] is None
+    assert res["expected_value"] == 0.0
+    assert res["positive_ev"] is False
+    assert "校正済み複勝確率 D が 0" in res["note"]
+    assert "モデル勝率が 0" not in res["note"]
+
+
+def test_place_ev_legacy_csv_falls_back_to_pl_with_reason(tmp_path):
+    pred_dir = tmp_path / "legacy_out"
+    _write_sample_predictions(pred_dir, "2026-12-20")
+    svc = _make_service(tmp_path, pred_dir)
+    try:
+        ev = svc.get_bet_ev("20261220-HANSHIN-11", "place", [1], odds=2.0)
+        expected_pl = pl_place_probabilities(
+            {1: 0.25, 2: 0.20, 3: 0.15, 4: 0.12, 5: 0.10, 6: 0.08, 7: 0.06, 8: 0.04},
+            top_k=3,
+        )[1]
+        assert ev["sold"] is True
+        assert ev["place_probability_format"] == "legacy_raw"
+        assert ev["probability_source"] == "plackett_luce_fallback"
+        assert ev["probability_source_reason"] == "legacy_csv_no_p_place_raw"
+        assert ev["method"] == "plackett_luce_from_p_win"
+        assert ev["hit_prob"] == pytest.approx(expected_pl, abs=1e-6)
+        assert ev["selected_horses"][0]["p_place_raw"] is None
+        assert "旧形式CSV" in ev["note"]
+        assert "未校正" in ev["note"]
+        assert "0.079〜0.094" in ev["note"]
+    finally:
+        svc.db.close()
+
+
+def test_place_ev_d_format_with_scratched_after_csv_falls_back_to_pl(tmp_path):
+    pred_dir = tmp_path / "d_out"
+    _write_d_predictions(pred_dir, "2026-12-21")
+    svc = _make_service(tmp_path, pred_dir)
+    try:
+        ev = svc.get_bet_ev("20261221-HANSHIN-11", "place", [2], scratched_horses=[1], odds=1.8)
+        # 馬番1取消除外後（残7頭、発売開始時8頭基準で3着払い）の PL と一致すること
+        raw_win = {1: 0.35, 2: 0.20, 3: 0.15, 4: 0.10, 5: 0.08, 6: 0.06, 7: 0.04, 8: 0.02}
+        norm_after_scratch, _, _ = normalize_win_probs(raw_win, scratched={1})
+        expected_pl = pl_place_probabilities(norm_after_scratch, top_k=3)[2]
+
+        assert ev["sold"] is True
+        assert ev["probability_source"] == "plackett_luce_fallback"
+        assert ev["probability_source_reason"] == "scratched_after_csv"
+        assert ev["method"] == "plackett_luce_from_p_win"
+        assert ev["scratched_excluded"] == [1]
+        assert ev["runner_count"] == 7
+        assert ev["payout_field_size"] == 8
+        assert ev["place_paid_count"] == 3
+        assert ev["hit_prob"] == pytest.approx(expected_pl, abs=1e-6)
+        assert "馬番 1" in ev["note"]
+        assert "取消" in ev["note"]
+    finally:
+        svc.db.close()
+
+
+def test_place_ev_k_boundary_7_horses_d_sum_2_with_and_without_initial_8(tmp_path):
+    pred_dir = tmp_path / "k_boundary"
+    probs7 = [0.32, 0.22, 0.16, 0.12, 0.08, 0.06, 0.04]
+    d7 = [0.50, 0.42, 0.35, 0.28, 0.20, 0.15, 0.10]  # 合計 = 2.00（7頭・2着払い前提の D）
+    raw7 = [0.40, 0.35, 0.30, 0.25, 0.20, 0.15, 0.10]
+    _write_d_predictions(pred_dir, "2026-12-21", probs=probs7, d_places=d7, raw_places=raw7)
+    svc = _make_service(tmp_path, pred_dir)
+    try:
+        # 1. initial_field_size=8（発売開始時8頭→取消でCSV 7頭、MCP は 3着払い k=3）→ k_mismatch で PL top3
+        ev_mismatch = svc.get_bet_ev("20261221-HANSHIN-11", "place", [1], initial_field_size=8)
+        expected_pl_top3 = pl_place_probabilities(dict(enumerate(probs7, start=1)), top_k=3)[1]
+        assert ev_mismatch["sold"] is True
+        assert ev_mismatch["place_paid_count"] == 3
+        assert ev_mismatch["probability_source"] == "plackett_luce_fallback"
+        assert ev_mismatch["probability_source_reason"] == "k_mismatch"
+        assert ev_mismatch["method"] == "plackett_luce_from_p_win"
+        assert ev_mismatch["hit_prob"] == pytest.approx(expected_pl_top3, abs=1e-6)
+        assert "2.0000" in ev_mismatch["note"]
+        assert "k=3" in ev_mismatch["note"]
+
+        # 2. initial_field_size 未指定（7頭→2着払い k=2、D合計=2.0）→ D 採用
+        ev_match = svc.get_bet_ev("20261221-HANSHIN-11", "place", [1])
+        assert ev_match["sold"] is True
+        assert ev_match["place_paid_count"] == 2
+        assert ev_match["probability_source"] == "model_D"
+        assert ev_match["probability_source_reason"] == "d_format_csv"
+        assert ev_match["method"] == "model_place_D_from_csv"
+        assert ev_match["hit_prob"] == pytest.approx(0.50, abs=1e-6)
+    finally:
+        svc.db.close()
+
+
+def test_place_ev_d_format_abnormal_sum_and_invalid_values_fallback_to_pl(tmp_path):
+    probs8 = [0.35, 0.20, 0.15, 0.10, 0.08, 0.06, 0.04, 0.02]
+    expected_pl = pl_place_probabilities(dict(enumerate(probs8, start=1)), top_k=3)[1]
+
+    # 1. 合計異常（sum = 3.05、許容誤差 0.01 超）→ k_mismatch
+    dir_bad_sum = tmp_path / "bad_sum"
+    _write_d_predictions(
+        dir_bad_sum,
+        "2026-12-21",
+        probs=probs8,
+        d_places=[0.69, 0.56, 0.49, 0.39, 0.33, 0.27, 0.20, 0.12],  # sum = 3.05
+    )
+    svc_sum = _make_service(tmp_path / "s1", dir_bad_sum)
+    try:
+        ev_sum = svc_sum.get_bet_ev("20261221-HANSHIN-11", "place", [1])
+        assert ev_sum["probability_source"] == "plackett_luce_fallback"
+        assert ev_sum["probability_source_reason"] == "k_mismatch"
+        assert ev_sum["hit_prob"] == pytest.approx(expected_pl, abs=1e-6)
+        assert "3.0500" in ev_sum["note"] and "k=3" in ev_sum["note"]
+    finally:
+        svc_sum.db.close()
+
+    # 2. CSV 内で欠損（空文字）→ invalid_d_values
+    dir_missing = tmp_path / "missing_d"
+    _write_d_predictions(
+        dir_missing,
+        "2026-12-21",
+        probs=probs8,
+        d_places=[0.64, 0.56, "", 0.39, 0.33, 0.27, 0.20, 0.12],
+    )
+    svc_miss = _make_service(tmp_path / "s2", dir_missing)
+    try:
+        ev_miss = svc_miss.get_bet_ev("20261221-HANSHIN-11", "place", [1])
+        assert ev_miss["probability_source"] == "plackett_luce_fallback"
+        assert ev_miss["probability_source_reason"] == "invalid_d_values"
+        assert ev_miss["hit_prob"] == pytest.approx(expected_pl, abs=1e-6)
+    finally:
+        svc_miss.db.close()
+
+    # 3. CSV 内で範囲外（1.05）→ invalid_d_values
+    dir_oob = tmp_path / "oob_d"
+    _write_d_predictions(
+        dir_oob,
+        "2026-12-21",
+        probs=probs8,
+        d_places=[1.05, 0.50, 0.40, 0.35, 0.30, 0.20, 0.10, 0.10],  # 合計=3.0 だが 1.05 > 1
+    )
+    svc_oob = _make_service(tmp_path / "s3", dir_oob)
+    try:
+        ev_oob = svc_oob.get_bet_ev("20261221-HANSHIN-11", "place", [1])
+        assert ev_oob["probability_source"] == "plackett_luce_fallback"
+        assert ev_oob["probability_source_reason"] == "invalid_d_values"
+        assert ev_oob["hit_prob"] == pytest.approx(expected_pl, abs=1e-6)
+    finally:
+        svc_oob.db.close()
+
+    # 4. 純粋関数へ NaN / inf / 負数 / キー欠落 を直接渡しても invalid_d_values でフォールバック
+    w8 = dict(enumerate(probs8, start=1))
+    base_d = {1: 0.64, 2: 0.56, 3: 0.49, 4: 0.39, 5: 0.33, 6: 0.27, 7: 0.20, 8: 0.12}
+    for bad_place in (
+        {**base_d, 8: float("nan")},
+        {**base_d, 8: float("inf")},
+        {**base_d, 8: -0.01},
+        {k: v for k, v in base_d.items() if k != 8},
+    ):
+        r = evaluate_bet_ev(
+            win_probs=w8, bet_type="place", horses=[1], place_probs=bad_place, place_prob_format="D"
+        )
+        assert r["probability_source"] == "plackett_luce_fallback"
+        assert r["probability_source_reason"] == "invalid_d_values"
+        assert r["hit_prob"] == pytest.approx(expected_pl, abs=1e-6)
+
+
+def test_wide_ev_stays_pl_with_overestimation_note(tmp_path):
+    pred_dir = tmp_path / "d_out"
+    _write_d_predictions(pred_dir, "2026-12-21")
+    svc = _make_service(tmp_path, pred_dir)
+    try:
+        probs = {1: 0.35, 2: 0.20, 3: 0.15, 4: 0.10, 5: 0.08, 6: 0.06, 7: 0.04, 8: 0.02}
+        expected_wide = pl_wide_probability(probs, 1, 2)
+
+        ev = svc.get_bet_ev("20261221-HANSHIN-11", "wide", [1, 2], odds=2.5)
+        assert ev["sold"] is True
+        assert ev["probability_source"] == "plackett_luce"
+        assert ev["probability_source_reason"] == "wide_pl_only"
+        assert ev["method"] == "plackett_luce_from_p_win"
+        assert ev["hit_prob"] == pytest.approx(expected_wide, abs=1e-6)
+        assert ev["expected_value"] == pytest.approx(round(expected_wide * 2.5, 4), abs=1e-6)
+        assert "15〜20%" in ev["note"]
+        assert "35.2%" in ev["note"] and "27.8%" in ev["note"]
+        assert "EV 1.0" in ev["note"]
+        assert "保守的" in ev["note"]
+    finally:
+        svc.db.close()
+
+
+def test_not_sold_cases_always_include_probability_source_fields(tmp_path):
+    # 複勝 4頭（D形式 CSV）: 発売なし
+    dir4 = tmp_path / "d4"
+    _write_d_predictions(
+        dir4,
+        "2026-12-21",
+        probs=[0.4, 0.3, 0.2, 0.1],
+        d_places=[0.0, 0.0, 0.0, 0.0],
+        raw_places=[0.6, 0.5, 0.4, 0.3],
+    )
+    svc4 = _make_service(tmp_path / "s4", dir4)
+    try:
+        ev_p4 = svc4.get_bet_ev("20261221-HANSHIN-11", "place", [1], odds=1.5)
+        assert ev_p4["sold"] is False
+        assert "probability_source" in ev_p4 and ev_p4["probability_source"] is None
+        assert ev_p4["probability_source_reason"] == "not_sold"
+        assert ev_p4["method"] is None
+    finally:
+        svc4.db.close()
+
+    # ワイド 3頭（D形式 CSV）: 発売なし
+    dir3 = tmp_path / "d3"
+    _write_d_predictions(
+        dir3,
+        "2026-12-21",
+        probs=[0.5, 0.3, 0.2],
+        d_places=[0.0, 0.0, 0.0],
+        raw_places=[0.7, 0.5, 0.3],
+    )
+    svc3 = _make_service(tmp_path / "s3", dir3)
+    try:
+        ev_w3 = svc3.get_bet_ev("20261221-HANSHIN-11", "wide", [1, 2], odds=1.5)
+        assert ev_w3["sold"] is False
+        assert "probability_source" in ev_w3 and ev_w3["probability_source"] is None
+        assert ev_w3["probability_source_reason"] == "not_sold"
+        assert ev_w3["method"] is None
+    finally:
+        svc3.db.close()
+
+
+@pytest.mark.anyio
+async def test_mcp_get_bet_ev_d_format_end_to_end(tmp_path):
+    pred_dir = tmp_path / "d_out"
+    _write_d_predictions(pred_dir, "2026-12-21")
+    svc = _make_service(tmp_path, pred_dir)
+    try:
+        server = create_server(svc)
+        async with Client(server) as client:
+            pred = await client.call_tool("get_model_predictions", {"race_id": "20261221-HANSHIN-11"})
+            assert not pred.is_error
+            assert pred.structured_content["place_probability_format"] == "D"
+            assert pred.structured_content["horses"][0]["p_place_raw"] == pytest.approx(0.42)
+
+            ev_d = await client.call_tool(
+                "get_bet_ev",
+                {"race_id": "20261221-HANSHIN-11", "bet_type": "place", "horses": [1], "odds": 1.6},
+            )
+            assert not ev_d.is_error
+            sc = ev_d.structured_content
+            assert sc["probability_source"] == "model_D"
+            assert sc["probability_source_reason"] == "d_format_csv"
+            assert sc["method"] == "model_place_D_from_csv"
+            assert sc["hit_prob"] == pytest.approx(0.64, abs=1e-6)
+            assert sc["expected_value"] == pytest.approx(round(0.64 * 1.6, 4), abs=1e-6)
+            assert sc["positive_ev"] is True
+    finally:
+        svc.db.close()

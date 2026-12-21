@@ -456,7 +456,7 @@ class KeibaService:
         scratched_horses: list[int] | None = None,
         initial_field_size: int | None = None,
     ) -> dict[str, Any]:
-        """モデル勝率から Plackett-Luce 近似で複勝・ワイドの的中確率・損益分岐オッズ・期待値を返す。"""
+        """複勝（校正済み D 優先・条件欠落時は PL フォールバック）・ワイド（PL）の的中確率・損益分岐オッズ・期待値を返す。"""
         pred = self.get_model_predictions(race_id)
         if not pred.get("available"):
             return {
@@ -469,6 +469,11 @@ class KeibaService:
 
         by_num = {h["number"]: h for h in pred["horses"] if h.get("number") is not None}
         win_probs = {num: h["p_win"] for num, h in by_num.items()}
+        place_prob_format = pred.get("place_probability_format")
+        if len(by_num) == len(pred["horses"]):
+            place_probs: dict[int, float | None] | None = {num: h["p_place"] for num, h in by_num.items()}
+        else:
+            place_probs = None
 
         ev = evaluate_bet_ev(
             win_probs=win_probs,
@@ -478,6 +483,8 @@ class KeibaService:
             odds_max=odds_max,
             scratched_horses=scratched_horses,
             initial_field_size=initial_field_size,
+            place_probs=place_probs,
+            place_prob_format=place_prob_format,
         )
         if ev.get("payout_field_size_source") == "win_probs_total":
             ev["payout_field_size_source"] = "csv_total_horses"
@@ -488,6 +495,7 @@ class KeibaService:
                 "name": by_num[num]["name"],
                 "p_win": by_num[num]["p_win"],
                 "p_place": by_num[num]["p_place"],
+                "p_place_raw": by_num[num].get("p_place_raw"),
                 "rank_win": by_num[num]["rank_win"],
                 "rank_place": by_num[num]["rank_place"],
             }
@@ -507,6 +515,7 @@ class KeibaService:
             "race_id": pred["race_id"],
             "available": True,
             "model_version": pred.get("model_version", "unknown"),
+            "place_probability_format": place_prob_format,
             "csv_shusso_tosu": pred.get("shusso_tosu"),
             "bataiju_missing": pred.get("bataiju_missing", False),
             "baba_missing": pred.get("baba_missing", False),
@@ -960,7 +969,7 @@ def build_service(config: AppConfig | None = None) -> KeibaService:
 
 INSTRUCTIONS = f"""競馬の買い目を決めて投票する MCP サーバです（現在はドライラン：実際の購入は行われません）。
 出馬表（get_race_card）は DB（JV-Data）有効時は既定で DB から過去分も含め取得します（未登録日は JRA へ自動フォールバックしません）。開催当日の最新差分（馬場状態・馬体重・取消/除外・騎手変更）を重ねるときは today_diff=true を指定してください。オッズ・結果・JRA 直接取得は JRA 公式サイトから取得します（取得元に負荷をかけないよう、サーバ側で間隔制限とキャッシュをしています。同じ情報を何度も取り直さないでください）。
-モデル分析: get_model_predictions で保存済み予測 CSV の勝率（p_win）・複勝率（p_place。未校正のため額面どおり読まないこと）を参照でき、get_bet_ev で p_win 由来の Plackett-Luce 近似による複勝・ワイドの的中確率・損益分岐オッズ・期待値を計算できます。
+モデル分析: get_model_predictions で保存済み予測 CSV の勝率（p_win）・複勝率（新形式 CSV の p_place は校正済み D 値、p_place_raw と旧形式 CSV の p_place は未校正の生値のため額面どおり読まないこと）を参照できます。get_bet_ev は複勝で校正済み D 値を優先し、条件（新形式・有効値・CSV 後取消なし・合計≒払戻頭数 k）を欠く場合は理由明記で p_win 由来の Plackett-Luce 近似へフォールバックします。ワイドは Plackett-Luce 近似のみで、高確率帯（p>=0.2）は 15〜20% ほど過大になりやすく（valid 2024: モデル1-2位同士 予測35.2%対実績27.8%）EV 1.0 付近の薄利買いは危険、穴同士（低確率帯）は保守的（過小側）に出ます。
 手順: get_race_card で出馬表 → 必要に応じて get_model_predictions / get_bet_ev /（重賞なら）get_race_insights → get_odds でオッズ → place_bet で投票（note に理由を書く）→ レース後に get_race_result または settle_pending_bets で結果取得・精算 → get_stats で成績を振り返る。
 race_id の形式: YYYYMMDD-競馬場コード-R番号（例: 20261101-TOKYO-11）。
 券種: {BET_TYPE_HELP}。
@@ -1021,7 +1030,8 @@ def create_server(service: KeibaService) -> MCPServer:
         """指定レースの予測モデル出力（各馬の勝率・複勝率・順位・馬体重/馬場欠損フラグ・モデル版数）を返す。
 
         保存済みの予測 CSV を読むだけで、推論の自動実行は行わない。予測が無い日は無い旨と推論コマンドの案内を返す。
-        p_place は未校正のため額面どおり読まず、期待値評価には p_win 由来の get_bet_ev を使うこと。
+        place_probability_format が "D"（新形式 CSV: p_place_raw 列あり）のとき、p_place は校正済み D（PL と再正規化別モデルの単純平均、レース内合計≒払戻頭数 k）、p_place_raw は未校正の生値のため額面どおり読まないこと。
+        place_probability_format が "legacy_raw"（旧形式 CSV: p_place_raw 列なし）のとき、p_place は未校正の生値（p_place_raw は null）のため額面どおり読まず、期待値評価には get_bet_ev を使うこと。
 
         Args:
             race_id: 例 20261220-HANSHIN-11
@@ -1038,11 +1048,15 @@ def create_server(service: KeibaService) -> MCPServer:
         scratched_horses: list[int] | None = None,
         initial_field_size: int | None = None,
     ) -> dict[str, Any]:
-        """モデル勝率（p_win）から Plackett-Luce 近似で複勝・ワイドの的中確率・損益分岐オッズ・期待値を計算する。
+        """複勝・ワイドの的中確率・損益分岐オッズ・期待値を計算する。
 
+        複勝（place）は新形式 CSV（p_place_raw 列あり）かつ全馬の p_place が有効・CSV 後取消なし・
+        |sum(D) - k| <= 0.01 をすべて満たす場合に校正済み D 値を優先使用し、1 つでも欠ける場合は理由を
+        明記して p_win 由来の Plackett-Luce 近似にフォールバックする。
+        ワイド（wide）は常に p_win 由来の Plackett-Luce 近似で算出する（高確率帯 p>=0.2 は 15〜20% ほど
+        過大になりやすく EV 1.0 付近の薄利買いは危険、穴同士は保守的）。
         払戻頭数・発売有無は JRA ルールに従い発売開始時頭数で判定する（未指定時は予測 CSV の取消除外前総頭数を
         発売開始時頭数とみなす。発売開始前の取消がある場合は initial_field_size を明示指定すること）。
-        確率計算自体は取消・除外を除いた実出走馬のみで行う。
 
         Args:
             race_id: 例 20261220-HANSHIN-11
@@ -1050,7 +1064,7 @@ def create_server(service: KeibaService) -> MCPServer:
             horses: 馬番の配列（複勝は 1 頭、ワイドは異なる 2 頭）
             odds: 任意のオッズ（複勝・ワイドの幅オッズの下限または単一オッズ）。指定すると期待値（確率×オッズ）を返す
             odds_max: 任意の上限オッズ（odds と併用して幅オッズの期待値レンジを計算）
-            scratched_horses: 予測 CSV 生成後に取消・除外となった馬番の配列（任意。除外して再正規化する）
+            scratched_horses: 予測 CSV 生成後に取消・除外となった馬番の配列（任意。指定があると複勝は D を使わず取消除外後の PL へフォールバック）
             initial_field_size: 発売開始時の頭数（任意。払戻頭数・発売有無の判定に使う。未指定時は予測 CSV の総頭数）
         """
         return service.get_bet_ev(

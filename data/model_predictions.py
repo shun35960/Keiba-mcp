@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -37,9 +38,12 @@ def _parse_float_field(value: str | None) -> float | None:
     if not s:
         return None
     try:
-        return float(s)
+        v = float(s)
     except ValueError:
         return None
+    if not math.isfinite(v):
+        return None
+    return v
 
 
 def _parse_flag(value: str | None) -> bool:
@@ -124,6 +128,8 @@ class ModelPredictionSource:
 
         with csv_path.open("r", encoding="utf-8", newline="") as f:
             reader = csv.DictReader(f)
+            fieldnames = list(reader.fieldnames or ())
+            has_p_place_raw_col = "p_place_raw" in fieldnames
             for row in reader:
                 row_rid = (row.get("race_id") or "").strip()
                 if row_rid == jv_rid:
@@ -153,11 +159,13 @@ class ModelPredictionSource:
                 ),
             }
 
+        place_probability_format = "D" if has_p_place_raw_col else "legacy_raw"
         horses: list[dict[str, Any]] = []
         for row in matched_rows:
             num = _parse_int_field(row.get("umaban"))
             p_win = _parse_float_field(row.get("p_win"))
             p_place = _parse_float_field(row.get("p_place"))
+            p_place_raw = _parse_float_field(row.get("p_place_raw")) if has_p_place_raw_col else None
             rank_win = _parse_int_field(row.get("rank_win"))
             rank_place = _parse_int_field(row.get("rank_place"))
             horses.append(
@@ -167,6 +175,7 @@ class ModelPredictionSource:
                     "horse_id": (row.get("horse") or "").strip(),
                     "p_win": p_win,
                     "p_place": p_place,
+                    "p_place_raw": p_place_raw,
                     "rank_win": rank_win,
                     "rank_place": rank_place,
                     "bataiju_missing": _parse_flag(row.get("bataiju_missing")),
@@ -189,7 +198,16 @@ class ModelPredictionSource:
             notes.append(f"馬体重欠損あり（{bataiju_missing_count}/{len(horses)}頭。事前推論時の値）。")
         if baba_missing:
             notes.append("馬場状態欠損あり（推論時点で未発表）。")
-        notes.append("p_win はレース内勝率（合計≒1）、p_place はモデルの複勝確率直接出力です。")
+        if place_probability_format == "D":
+            notes.append(
+                "p_win はレース内勝率（合計≒1）、p_place は校正済みD（PLと再正規化別モデルの単純平均、"
+                "レース内合計≒払戻頭数k）、p_place_raw は未校正の生値のため額面どおり読まないでください。"
+            )
+        else:
+            notes.append(
+                "p_win はレース内勝率（合計≒1）、p_place は未校正の生値のため額面どおり読まないでください。"
+                "複勝EVはPLフォールバックになります。"
+            )
 
         return {
             "race_id": rid,
@@ -204,6 +222,7 @@ class ModelPredictionSource:
             "horse_count": len(horses),
             "model_version": model_version,
             "data_kubun": data_kubun,
+            "place_probability_format": place_probability_format,
             "bataiju_missing": bataiju_missing,
             "bataiju_missing_count": bataiju_missing_count,
             "baba_missing": baba_missing,

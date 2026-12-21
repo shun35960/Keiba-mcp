@@ -1054,12 +1054,14 @@ def test_jv_db_accepts_kubun_a_and_b_and_instructions_updated():
     assert res.data_kubun == ("B",)
     assert len(res.races) == 1
 
-    # 欠陥4: INSTRUCTIONS が現状に合わせて更新され、既存の投票ガード記述も残っていること
+    # 欠陥4: INSTRUCTIONS が現状に合わせて更新され、既存の投票ガード記述・未校正警告・ワイド過大注記が残っていること
     assert "JV-Data" in INSTRUCTIONS
     assert "today_diff" in INSTRUCTIONS
     assert "get_model_predictions" in INSTRUCTIONS
     assert "get_bet_ev" in INSTRUCTIONS
-    assert "p_place" in INSTRUCTIONS and "未校正" in INSTRUCTIONS
+    assert "p_place" in INSTRUCTIONS and "p_place_raw" in INSTRUCTIONS and "未校正" in INSTRUCTIONS
+    assert "校正済み D" in INSTRUCTIONS and "フォールバック" in INSTRUCTIONS
+    assert "ワイド" in INSTRUCTIONS and "15〜20%" in INSTRUCTIONS and "35.2%" in INSTRUCTIONS and "27.8%" in INSTRUCTIONS
     assert "ガード層" in INSTRUCTIONS
 
 

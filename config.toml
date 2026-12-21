@@ -31,6 +31,26 @@ user_agent = "keiba-mcp (personal use)"
 # true: 発走前でも結果を返す（動作確認用。結果を見てから投票できてしまうので通常は使わない）
 instant_results = false
 
+[data.jv_db]
+# JV-Data PostgreSQL から出馬表を読むか（既定 false = 無効。ローカル環境で上書きして有効化する）
+# 有効時は get_race_card の既定取得元が DB になり、投票・オッズ・結果の経路（data.source）は変えない
+enabled = false
+host = "127.0.0.1"
+port = 15432
+connect_timeout_sec = 10
+# SSH トンネル未起動時に起動するスクリプト（任意。空なら自動起動しない）
+tunnel_script = ""
+# 認証情報（.env）を都度 SSH 取得するための接続先とファイルパス（空なら未設定。パスワードはここに書かない）
+ssh_host = ""
+ssh_config = ""
+remote_env_path = ""
+
+[model]
+# モデル予測 CSV（<YYYY-MM-DD>_predictions.csv と <YYYY-MM-DD>_run.json）の置き場。空なら無効
+predictions_dir = ""
+# 予測 CSV が無い日に返す推論コマンドの案内文（任意。{date} を対象日に置換。空なら汎用案内）
+infer_command_hint = ""
+
 [voter]
 # 投票方式: "dry_run"（記録だけ。実際には買わない）または "browser"（即PAT で実際に購入する）
 # 実際に購入するのは、人間がここを "browser" に書き換えたときだけ

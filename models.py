@@ -82,10 +82,50 @@ def combination_key(bet_type: BetType, horses: tuple[int, ...] | list[int]) -> s
 
 
 # --------------------------------------------------------------------------
-# race_id
+# 競馬場コード・race_id
 # --------------------------------------------------------------------------
 
+# JRA の場コード（JV-Data keibajo_code） -> (race_id に使う英字コード, 日本語名)
+COURSE_CODES: dict[str, tuple[str, str]] = {
+    "01": ("SAPPORO", "札幌"),
+    "02": ("HAKODATE", "函館"),
+    "03": ("FUKUSHIMA", "福島"),
+    "04": ("NIIGATA", "新潟"),
+    "05": ("TOKYO", "東京"),
+    "06": ("NAKAYAMA", "中山"),
+    "07": ("CHUKYO", "中京"),
+    "08": ("KYOTO", "京都"),
+    "09": ("HANSHIN", "阪神"),
+    "10": ("KOKURA", "小倉"),
+}
+COURSE_BY_ALPHA: dict[str, tuple[str, str]] = {
+    alpha: (code, name) for code, (alpha, name) in COURSE_CODES.items()
+}
+COURSE_BY_NAME: dict[str, str] = {name: alpha for alpha, name in COURSE_CODES.values()}
+
 _RACE_ID_RE = re.compile(r"^(\d{8})-([A-Z]+)-(\d{1,2})$")
+_JV_RACE_ID_RE = re.compile(r"^(\d{8})(\d{2})(\d{2})$")
+
+
+def normalize_course_alpha(course: str) -> str | None:
+    """競馬場の表記（'09'/'9'/'HANSHIN'/'hanshin'/'阪神'/'阪神競馬場'）を英字コードに正規化する。不明なら None。"""
+    raw = str(course).strip()
+    if not raw:
+        return None
+    upper = raw.upper()
+    if upper in COURSE_BY_ALPHA:
+        return upper
+    if raw.isdigit():
+        code = raw.zfill(2)
+        if code in COURSE_CODES:
+            return COURSE_CODES[code][0]
+    return COURSE_BY_NAME.get(raw.removesuffix("競馬場"))
+
+
+def course_to_code(course: str) -> str | None:
+    """競馬場の表記を JV-Data の2桁場コード（'01'〜'10'）に変換する。不明なら None。"""
+    alpha = normalize_course_alpha(course)
+    return COURSE_BY_ALPHA[alpha][0] if alpha is not None else None
 
 
 @dataclass(frozen=True)
@@ -121,6 +161,33 @@ def canonical_race_id(race_id: str) -> str:
     """表記ゆれ（小文字・R番号1桁）を正規形にそろえる。"""
     k = parse_race_id(race_id)
     return make_race_id(k.date, k.course, k.number)
+
+
+def race_id_to_jv_id(race_id: str) -> str:
+    """race_id（例: 20261220-HANSHIN-11）を JV/予測CSV の12桁 ID（例: 202612200911）に変換する。"""
+    k = parse_race_id(race_id)
+    info = COURSE_BY_ALPHA.get(k.course)
+    if info is None:
+        raise ValueError(f"race_id '{race_id}' の競馬場コード '{k.course}' は JRA 10場に対応していません。")
+    return f"{k.date:%Y%m%d}{info[0]}{k.number:02d}"
+
+
+def jv_id_to_race_id(jv_race_id: str) -> str:
+    """JV/予測CSV の12桁 ID（例: 202612200911）を正規形 race_id（例: 20261220-HANSHIN-11）に変換する。"""
+    m = _JV_RACE_ID_RE.match(str(jv_race_id).strip())
+    if not m:
+        raise ValueError(f"JV race_id '{jv_race_id}' の形式が不正です（12桁数字 YYYYMMDDCCRR）。")
+    try:
+        d = datetime.strptime(m.group(1), "%Y%m%d").date()
+    except ValueError as e:
+        raise ValueError(f"JV race_id '{jv_race_id}' の日付が不正です。") from e
+    code = m.group(2)
+    if code not in COURSE_CODES:
+        raise ValueError(f"JV race_id '{jv_race_id}' の場コード '{code}' は JRA 10場に対応していません。")
+    number = int(m.group(3))
+    if not 1 <= number <= 12:
+        raise ValueError(f"JV race_id '{jv_race_id}' のレース番号が不正です（1〜12）。")
+    return make_race_id(d, COURSE_CODES[code][0], number)
 
 
 # --------------------------------------------------------------------------
@@ -203,6 +270,7 @@ class Race:
     horses: tuple[Horse, ...]
     race_class: str = ""  # 例: 3歳以上 オープン ハンデ
     grade: str = ""  # G1〜G3・L・JG1〜JG3。格なし・判定できないときは空
+    track_condition: str = ""  # 馬場状態（良/稍重/重/不良。未発表・不明なら空）
 
     def runner_numbers(self) -> set[int]:
         """出走する（取消・除外でない）馬番。"""

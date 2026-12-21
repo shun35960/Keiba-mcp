@@ -12,23 +12,7 @@ from datetime import date, datetime, time
 
 from bs4 import BeautifulSoup, Tag
 
-from models import JST, BetType, Horse, PastRace, combination_key
-
-# JRA の場コード -> (race_id に使う英字コード, 日本語名)
-COURSE_CODES: dict[str, tuple[str, str]] = {
-    "01": ("SAPPORO", "札幌"),
-    "02": ("HAKODATE", "函館"),
-    "03": ("FUKUSHIMA", "福島"),
-    "04": ("NIIGATA", "新潟"),
-    "05": ("TOKYO", "東京"),
-    "06": ("NAKAYAMA", "中山"),
-    "07": ("CHUKYO", "中京"),
-    "08": ("KYOTO", "京都"),
-    "09": ("HANSHIN", "阪神"),
-    "10": ("KOKURA", "小倉"),
-}
-COURSE_BY_ALPHA = {alpha: (code, name) for code, (alpha, name) in COURSE_CODES.items()}
-COURSE_BY_NAME = {name: alpha for alpha, name in COURSE_CODES.values()}
+from models import COURSE_BY_ALPHA, COURSE_BY_NAME, COURSE_CODES, JST, BetType, Horse, PastRace, combination_key
 
 # オッズページの種別番号（cname の pw15X）
 ODDS_KIND: dict[BetType, str] = {
@@ -188,6 +172,35 @@ class ParsedRace:
     surface: str
     distance: int
     horses: list[Horse] = field(default_factory=list)
+    track_condition: str = ""
+
+
+_BABA_COND_RE = re.compile(r"(稍重|不良|良|重)")
+
+
+def _parse_track_condition(header: Tag, surface: str) -> str:
+    """見出し内の馬場状態（良/稍重/重/不良）を取得する。無ければ空文字。"""
+    baba = header.select_one(".baba, .baba_line, .cell.baba")
+    if baba is None:
+        return ""
+    # 芝・ダート別の li（例: li.turf / li.dirt）があればレースの馬場種別を優先
+    want_dirt = "ダ" in surface
+    preferred = baba.select_one("li.dirt") if want_dirt else baba.select_one("li.turf")
+    if preferred is not None:
+        m = _BABA_COND_RE.search(_text(preferred))
+        if m:
+            return m.group(1)
+    raw = _text(baba)
+    if want_dirt:
+        m = re.search(r"ダ(?:ート)?\s*[:：]?\s*(稍重|不良|良|重)", raw)
+        if m:
+            return m.group(1)
+    else:
+        m = re.search(r"芝\s*[:：]?\s*(稍重|不良|良|重)", raw)
+        if m:
+            return m.group(1)
+    m = _BABA_COND_RE.search(raw)
+    return m.group(1) if m else ""
 
 
 _DATE_RE = re.compile(r"(\d{4})年(\d{1,2})月(\d{1,2})日.*?\d+回(\D+?)\d+日")
@@ -224,6 +237,7 @@ def _parse_header(header: Tag) -> ParsedRace:
         race_class=race_class,
         surface=surface,
         distance=distance or 0,
+        track_condition=_parse_track_condition(header, surface),
     )
 
 

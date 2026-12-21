@@ -154,6 +154,7 @@ class JraDataSource(DataSource):
             horses=tuple(pr.horses),
             race_class=pr.race_class,
             grade=grade,
+            track_condition=pr.track_condition,
         )
 
     @staticmethod

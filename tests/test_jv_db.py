@@ -12,11 +12,15 @@ import pytest
 from config import JvDbConfig, load_config
 from data.base import DataSource
 from data.jv_db import (
+    ENTRY_DATA_KUBUN,
     JvDbConnectionError,
     JvDbReader,
+    SQL_ENTRIES_FOR_RACES,
+    SQL_RACES_BY_DATE,
     build_horse,
     build_past_race,
     build_race,
+    classify_jockey_diff,
     decode_baba,
     decode_grade,
     decode_horse_weight,
@@ -33,8 +37,8 @@ from data.jv_db import (
     pick_track_condition,
     strip_jv_text,
 )
-from data.jra_parse import parse_race_cards
-from data.scraper import FetchError
+from data.jra_parse import parse_meeting_track_conditions, parse_race_cards, pick_meeting_track_condition
+from data.scraper import FetchError, JraDataSource, JraFetcher
 from db import Database
 from mcp.client.client import Client
 from models import (
@@ -51,7 +55,7 @@ from models import (
     normalize_course_alpha,
     race_id_to_jv_id,
 )
-from server import KeibaService, create_server
+from server import INSTRUCTIONS, KeibaService, create_server
 from tests.conftest import Clock, make_config
 from voter.dry_run import DryRunVoter
 
@@ -710,6 +714,386 @@ async def test_mcp_get_race_card_surfaces_db_connection_error_as_tool_error(tmp_
             assert res.is_error is True
     finally:
         svc.db.close()
+
+
+# ------------------------------------------------------------------
+# 6. 第2ラウンド回帰テスト（欠陥1: 複数レース馬場 / 欠陥3: 騎手偽陽性 / 欠陥4 / 検討1・2）
+# ------------------------------------------------------------------
+
+
+def test_jra_parse_meeting_track_conditions_and_no_surface_cross_contamination():
+    # 実 HTML 構造（ダートは li.durt）の最小断片で芝=良・ダート=稍重を正確に分離できること
+    rlist_html = """
+    <html><body>
+      <div class="opt"><ul>
+        <li class="weather"><span class="inner"><span class="cap">天候</span><span class="txt">晴</span></span></li>
+        <li class="turf"><span class="inner"><span class="cap">芝</span><span class="txt">良</span></span></li>
+        <li class="durt"><span class="inner"><span class="cap">ダート</span><span class="txt">稍重</span></span></li>
+      </ul></div>
+    </body></html>
+    """
+    conds = parse_meeting_track_conditions(rlist_html)
+    assert conds == {"芝": "良", "ダート": "稍重"}
+    assert pick_meeting_track_condition(conds, "芝") == "良"
+    assert pick_meeting_track_condition(conds, "ダート") == "稍重"
+    assert pick_meeting_track_condition(conds, "芝→ダート") == "良"
+    # 芝しか取れていないときにダートへ流用しないこと
+    assert pick_meeting_track_condition({"芝": "良"}, "ダート") == ""
+    assert pick_meeting_track_condition({"ダート": "重"}, "芝") == ""
+
+    # 詳細見出しで芝表記しかない HTML をダートレースに流用しないこと／ダート（li.durt）も取れること
+    turf_only_for_dirt = """
+    <html><body><table class="basic"><caption><div class="race_header">
+      <div class="date_line"><div class="inner">
+        <div class="cell date">2026年12月19日（土曜） 5回中山5日</div>
+        <div class="cell time">発走時刻：<strong>13時55分</strong></div>
+        <div class="cell baba"><ul><li class="turf"><span class="cap">芝</span><span class="txt">良</span></li></ul></div>
+      </div></div>
+      <div class="race_title"><div class="num"><div class="race_number"><img alt="8レース"></div></div>
+      <div class="txt"><h2><span class="race_name">ダートテスト</span></h2>
+      <div class="type"><div class="cell course">1,200<span class="detail">（ダート・右）</span></div></div></div></div>
+    </div></caption><tbody></tbody></table></body></html>
+    """
+    (r_dirt_mismatch,) = parse_race_cards(turf_only_for_dirt)
+    assert r_dirt_mismatch.track_condition == ""
+
+    durt_html = turf_only_for_dirt.replace(
+        '<li class="turf"><span class="cap">芝</span><span class="txt">良</span></li>',
+        '<li class="durt"><span class="cap">ダート</span><span class="txt">稍重</span></li>',
+    )
+    (r_dirt_ok,) = parse_race_cards(durt_html)
+    assert r_dirt_ok.track_condition == "稍重"
+
+
+def test_jra_data_source_get_races_fills_track_condition_from_race_list_without_extra_requests(tmp_path):
+    """pw01des（一覧ページ）に馬場要素が無くても、取得済みの pw01drl から芝・ダート別に補完され追加アクセスしない。"""
+    import httpx
+
+    index_html = """
+    <a onclick="doAction('/JRADB/accessD.html', 'pw01drl00092026050520261219/7D')">阪神</a>
+    """
+    rlist_html = """
+    <html><body>
+      <div class="opt"><ul>
+        <li class="turf"><span class="cap">芝</span><span class="txt">良</span></li>
+        <li class="durt"><span class="cap">ダート</span><span class="txt">稍重</span></li>
+      </ul></div>
+      <a onclick="doAction('/JRADB/accessD.html', 'pw01des01092026050520261219/8E')">全レース</a>
+      <table><tr><td><a onclick="doAction('/JRADB/accessD.html', 'pw01dde0109202605050120261219/AA')">1R</a></td></tr>
+      <tr><td><a onclick="doAction('/JRADB/accessD.html', 'pw01dde0109202605051120261219/BB')">11R</a></td></tr></table>
+    </body></html>
+    """
+    # pw01des には .baba 要素が存在しない（実サイトと同じ構造）
+    des_html = """
+    <html><body>
+      <table><caption><div class="race_header">
+        <div class="date_line"><div class="cell date">2026年12月19日（土曜） 5回阪神5日</div>
+        <div class="cell time">発走時刻：<strong>10時00分</strong></div></div>
+        <div class="race_title"><div class="race_number"><img alt="1レース"></div>
+        <h2><span class="race_name">ダート1R</span></h2>
+        <div class="type"><div class="cell course">1,400<span class="detail">（ダート・右）</span></div></div></div>
+      </div></caption><tbody></tbody></table>
+      <table><caption><div class="race_header">
+        <div class="date_line"><div class="cell date">2026年12月19日（土曜） 5回阪神5日</div>
+        <div class="cell time">発走時刻：<strong>15時30分</strong></div></div>
+        <div class="race_title"><div class="race_number"><img alt="11レース"></div>
+        <h2><span class="race_name">芝11R</span></h2>
+        <div class="type"><div class="cell course">1,600<span class="detail">（芝・右）</span></div></div></div>
+      </div></caption><tbody></tbody></table>
+    </body></html>
+    """
+    pages = {
+        "pw01dli00/F3": index_html,
+        "pw01drl00092026050520261219/7D": rlist_html,
+        "pw01des01092026050520261219/8E": des_html,
+    }
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = request.content.decode("utf-8")
+        cname = body.split("cname=", 1)[1].replace("%2F", "/")
+        requested.append(cname)
+        return httpx.Response(200, content=pages[cname].encode("utf-8"), headers={"content-type": "text/html; charset=utf-8"})
+
+    fetcher = JraFetcher(tmp_path / "cache.sqlite", min_interval=0.0, transport=httpx.MockTransport(handler), sleep=lambda _: None)
+    try:
+        ds = JraDataSource(fetcher)
+        races = ds.get_races(date(2026, 12, 19), "HANSHIN")
+        assert [(r.number, r.surface, r.track_condition) for r in races] == [
+            (1, "ダート", "稍重"),
+            (11, "芝", "良"),
+        ]
+        # 詳細ページ（pw01dde）への追加アクセスは 0 回（index + rlist + des の3回のみ）
+        assert requested == [
+            "pw01dli00/F3",
+            "pw01drl00092026050520261219/7D",
+            "pw01des01092026050520261219/8E",
+        ]
+    finally:
+        fetcher.close()
+
+
+def test_today_diff_multi_race_fills_track_condition_per_course_surface_and_marks_missing(tmp_path):
+    """複数レース today_diff の回帰テスト:
+    1) get_races が馬場空でも場×芝ダ単位で代表詳細から補完し、芝ダを取り違えない
+    2) どうしても取れないレースが残る場合は status='partial' かつ欠損リスト・出所が明記される
+    """
+    # DB 側: 阪神 1R(ダート)・2R(ダート)・11R(芝)・12R(芝) + 中山 11R(芝)
+    ra_rows = [
+        _sample_ra_row("2026", "1219", "09", "01", name="阪神ダート1R", track="23", hasso="1000"),
+        _sample_ra_row("2026", "1219", "09", "02", name="阪神ダート2R", track="23", hasso="1030"),
+        _sample_ra_row("2026", "1219", "09", "11", name="阪神芝11R", track="18", hasso="1530"),
+        _sample_ra_row("2026", "1219", "09", "12", name="阪神芝12R", track="18", hasso="1610"),
+        _sample_ra_row("2026", "1219", "06", "11", name="中山芝11R", track="18", hasso="1545"),
+    ]
+    se_rows = [
+        _sample_se_row("09", "01", "01", "2024100001"),
+        _sample_se_row("09", "02", "01", "2024100002"),
+        _sample_se_row("09", "11", "01", "2024100003"),
+        _sample_se_row("09", "12", "01", "2024100004"),
+        _sample_se_row("06", "11", "01", "2024100005"),
+    ]
+
+    def _mk_jra(rid: str, course: str, num: int, surface: str, cond: str) -> Race:
+        return Race(
+            race_id=rid,
+            date=date(2026, 12, 19),
+            course=course,
+            course_name="阪神" if course == "HANSHIN" else "中山",
+            number=num,
+            name="JRA名",
+            surface=surface,
+            distance=1600,
+            post_time=datetime(2026, 12, 19, 15, 0, tzinfo=JST),
+            track_condition=cond,
+            horses=(Horse(number=1, name="テスト馬", jockey="架空太郎", horse_weight=480, horse_weight_diff=2),),
+        )
+
+    # ケースA: get_races は全レース track_condition=""（一覧ページに馬場なし）、get_race 詳細で場×芝ダごとに異なる馬場が取れる
+    list_races = [
+        _mk_jra("20261219-HANSHIN-01", "HANSHIN", 1, "ダート", ""),
+        _mk_jra("20261219-HANSHIN-02", "HANSHIN", 2, "ダート", ""),
+        _mk_jra("20261219-HANSHIN-11", "HANSHIN", 11, "芝", ""),
+        _mk_jra("20261219-HANSHIN-12", "HANSHIN", 12, "芝", ""),
+        _mk_jra("20261219-NAKAYAMA-11", "NAKAYAMA", 11, "芝", ""),
+    ]
+    detail_map = {
+        "20261219-HANSHIN-02": _mk_jra("20261219-HANSHIN-02", "HANSHIN", 2, "ダート", "稍重"),
+        "20261219-HANSHIN-12": _mk_jra("20261219-HANSHIN-12", "HANSHIN", 12, "芝", "良"),
+        "20261219-NAKAYAMA-11": _mk_jra("20261219-NAKAYAMA-11", "NAKAYAMA", 11, "芝", "重"),
+    }
+
+    class ListAndDetailSpy(SpyDataSource):
+        def get_races(self, race_date: date, course: str | None = None) -> list[Race]:
+            self.calls.append(("get_races", (race_date, course)))
+            return list(list_races)
+
+        def get_race(self, race_id: str) -> Race | None:
+            self.calls.append(("get_race", race_id))
+            return detail_map.get(race_id)
+
+    spy = ListAndDetailSpy()
+    conn = FakeConn([ra_rows, se_rows])
+    svc = _make_jra_configured_service(
+        tmp_path, spy=spy, jv_db=JvDbReader(JvDbConfig(enabled=True), connect_fn=lambda: conn),
+        now=datetime(2026, 12, 19, 14, 0, tzinfo=JST),
+    )
+    try:
+        card = svc.get_race_card("2026-12-19", today_diff=True)
+        td = card["today_diff"]
+        assert td["applied"] is True
+        assert td["status"] == "applied"
+        assert td["track_condition_obtained"] == 5
+        assert td["track_condition_missing"] == 0
+
+        by_id = {r["race_id"]: r for r in card["races"]}
+        # 芝とダートの取り違えがないこと
+        assert by_id["20261219-HANSHIN-01"]["track_condition"] == "稍重"
+        assert by_id["20261219-HANSHIN-02"]["track_condition"] == "稍重"
+        assert by_id["20261219-HANSHIN-11"]["track_condition"] == "良"
+        assert by_id["20261219-HANSHIN-12"]["track_condition"] == "良"
+        assert by_id["20261219-NAKAYAMA-11"]["track_condition"] == "重"
+
+        # 出所表記: 代表レースは race_detail、同場同芝ダの他レースは course_surface_detail
+        assert td["diffs"]["20261219-HANSHIN-02"]["track_condition_source"] == "race_detail"
+        assert td["diffs"]["20261219-HANSHIN-01"]["track_condition_source"] == "course_surface_detail"
+        assert td["diffs"]["20261219-HANSHIN-01"]["track_condition_from_race"] == "20261219-HANSHIN-02"
+        assert td["diffs"]["20261219-HANSHIN-12"]["track_condition_source"] == "race_detail"
+        assert td["diffs"]["20261219-HANSHIN-11"]["track_condition_source"] == "course_surface_detail"
+        assert td["diffs"]["20261219-HANSHIN-11"]["track_condition_from_race"] == "20261219-HANSHIN-12"
+
+        # 5レースに対し get_race は (阪神ダ, 阪神芝, 中山芝) の 3回のみ（同一場×芝ダで重複アクセスしない）
+        detail_calls = [arg for fn, arg in spy.calls if fn == "get_race"]
+        assert len(detail_calls) == 3
+    finally:
+        svc.db.close()
+
+    # ケースB: 阪神ダートの詳細からも馬場が取れない → 芝の「良」を流用せず status='partial' で明記
+    detail_map_missing_dirt = {
+        "20261219-HANSHIN-02": _mk_jra("20261219-HANSHIN-02", "HANSHIN", 2, "ダート", ""),
+        "20261219-HANSHIN-12": _mk_jra("20261219-HANSHIN-12", "HANSHIN", 12, "芝", "良"),
+        "20261219-NAKAYAMA-11": _mk_jra("20261219-NAKAYAMA-11", "NAKAYAMA", 11, "芝", "重"),
+    }
+
+    class MissingDirtSpy(SpyDataSource):
+        def get_races(self, race_date: date, course: str | None = None) -> list[Race]:
+            return list(list_races)
+
+        def get_race(self, race_id: str) -> Race | None:
+            return detail_map_missing_dirt.get(race_id)
+
+    conn2 = FakeConn([ra_rows, se_rows])
+    svc2 = _make_jra_configured_service(
+        tmp_path, spy=MissingDirtSpy(), jv_db=JvDbReader(JvDbConfig(enabled=True), connect_fn=lambda: conn2),
+        now=datetime(2026, 12, 19, 14, 0, tzinfo=JST),
+    )
+    try:
+        card2 = svc2.get_race_card("2026-12-19", today_diff=True)
+        td2 = card2["today_diff"]
+        # 空文字＋status="applied" のままにしない
+        assert td2["applied"] is True
+        assert td2["status"] == "partial"
+        assert td2["track_condition_obtained"] == 3
+        assert td2["track_condition_missing"] == 2
+        assert td2["missing_track_condition_races"] == ["20261219-HANSHIN-01", "20261219-HANSHIN-02"]
+        assert "未取得" in td2["note"]
+        assert td2["diffs"]["20261219-HANSHIN-01"]["track_condition_status"] == "missing"
+        assert td2["diffs"]["20261219-HANSHIN-01"]["track_condition_source"] == "missing"
+        by_id2 = {r["race_id"]: r for r in card2["races"]}
+        # ダートに芝の「良」が流用されていないこと
+        assert "track_condition" not in by_id2["20261219-HANSHIN-01"]
+        assert by_id2["20261219-HANSHIN-11"]["track_condition"] == "良"
+    finally:
+        svc2.db.close()
+
+
+def test_jockey_diff_classification_eliminates_false_positives_and_keeps_real_changes():
+    # 偽陽性（明白な表記差・減量記号差）は変更扱いしない
+    assert classify_jockey_diff("今村聖奈", "◇ 今村 聖奈")[0] == "same"
+    assert classify_jockey_diff("井上敏樹", "▲ 井上 敏樹")[0] == "same"
+    assert classify_jockey_diff("ルメール", "C.ルメール")[0] == "notation_diff"
+    assert classify_jockey_diff("Ｍ．デム", "M.デムーロ")[0] == "notation_diff"
+    assert classify_jockey_diff("石川裕紀", "石川 裕紀人")[0] == "notation_diff"
+    assert classify_jockey_diff("吉村誠之", "吉村 誠之助")[0] == "notation_diff"
+    assert classify_jockey_diff("マーカン", "T.マーカンド")[0] == "notation_diff"
+    assert classify_jockey_diff("プーシャ", "A.プーシャン")[0] == "notation_diff"
+    assert classify_jockey_diff("永島まな", "◇ 永島 まなみ")[0] == "notation_diff"
+
+    # 本物の変更は絶対に落とさない（同姓別人・兄弟イニシャル違い・1文字一致を含む）
+    assert classify_jockey_diff("斎藤新", "川田 将雅")[0] == "change"
+    assert classify_jockey_diff("Ｍ．デム", "C.デムーロ")[0] == "change"  # イニシャル不一致
+    assert classify_jockey_diff("横山武史", "横山 和生")[0] == "change"    # 同姓別人
+    assert classify_jockey_diff("武豊", "武 幸四郎")[0] == "change"        # 同姓別人
+    assert classify_jockey_diff("幸", "幸 英明")[0] == "change"            # 1文字だけの一致は同一視しない
+
+    # 迷うケース（3文字包含だが明白な JV 4文字ルール外）は変更として残し表記差可能性フラグ
+    assert classify_jockey_diff("デムー", "M.デムーロ")[0] == "ambiguous_change"
+
+    # 12/20 阪神11R 実パターンの再現: 4件中3件が表記差、1件（斎藤新→川田将雅）だけ jockey_changes に残る
+    base = Race(
+        race_id="20261220-HANSHIN-11",
+        date=date(2026, 12, 20),
+        course="HANSHIN",
+        course_name="阪神",
+        number=11,
+        name="朝日杯FS",
+        surface="芝",
+        distance=1600,
+        post_time=datetime(2026, 12, 20, 15, 40, tzinfo=JST),
+        horses=(
+            Horse(number=2, name="馬2", jockey="ルメール"),
+            Horse(number=6, name="馬6", jockey="斎藤新"),
+            Horse(number=7, name="馬7", jockey="Ｍ．デム"),
+            Horse(number=15, name="馬15", jockey="今村聖奈"),
+            Horse(number=16, name="馬16", jockey="吉村誠之"),
+            Horse(number=17, name="馬17", jockey="デムー"),
+        ),
+    )
+    jra = Race(
+        race_id="20261220-HANSHIN-11",
+        date=date(2026, 12, 20),
+        course="HANSHIN",
+        course_name="阪神",
+        number=11,
+        name="朝日杯FS",
+        surface="芝",
+        distance=1600,
+        post_time=datetime(2026, 12, 20, 15, 40, tzinfo=JST),
+        track_condition="稍重",
+        horses=(
+            Horse(number=2, name="馬2", jockey="C.ルメール"),
+            Horse(number=6, name="馬6", jockey="川田 将雅"),
+            Horse(number=7, name="馬7", jockey="M.デムーロ"),
+            Horse(number=15, name="馬15", jockey="◇ 今村 聖奈"),
+            Horse(number=16, name="馬16", jockey="吉村 誠之助"),
+            Horse(number=17, name="馬17", jockey="M.デムーロ"),
+        ),
+    )
+    merged, summary = merge_today_diff(base, jra, track_condition_source="race_detail")
+    assert summary["jockey_changes"] == [
+        {"number": 6, "from": "斎藤新", "to": "川田 将雅"},
+        {"number": 17, "from": "デムー", "to": "M.デムーロ", "possible_notation_diff": True},
+    ]
+    assert [d["number"] for d in summary["jockey_notation_diffs"]] == [2, 7, 16]
+    by_num = {h.number: h for h in merged.horses}
+    assert by_num[6].jockey == "川田 将雅"  # 本物の変更は反映
+    assert by_num[2].jockey == "ルメール"   # 表記差は DB 土台維持
+    assert by_num[15].jockey == "今村聖奈"  # 減量記号のみ差は DB 土台維持
+
+
+def test_jv_db_accepts_kubun_a_and_b_and_instructions_updated():
+    assert "A" in ENTRY_DATA_KUBUN and "B" in ENTRY_DATA_KUBUN
+    assert "'A','B'" in SQL_RACES_BY_DATE
+    assert "'A','B'" in SQL_ENTRIES_FOR_RACES
+
+    # data_kubun='B'（修正データ）でも in_db=True で正常に取得できる
+    conn = FakeConn([[_sample_ra_row(kubun="B")], [_sample_se_row()]])
+    reader = JvDbReader(JvDbConfig(enabled=True), connect_fn=lambda: conn)
+    res = reader.get_race_cards(date(2026, 12, 20), "HANSHIN", 11, past_count=0)
+    assert res.in_db is True
+    assert res.data_kubun == ("B",)
+    assert len(res.races) == 1
+
+    # 欠陥4: INSTRUCTIONS が現状に合わせて更新され、既存の投票ガード記述も残っていること
+    assert "JV-Data" in INSTRUCTIONS
+    assert "today_diff" in INSTRUCTIONS
+    assert "get_model_predictions" in INSTRUCTIONS
+    assert "get_bet_ev" in INSTRUCTIONS
+    assert "p_place" in INSTRUCTIONS and "未校正" in INSTRUCTIONS
+    assert "ガード層" in INSTRUCTIONS
+
+
+def test_jv_db_prewarm_is_non_blocking_safe_and_disabled_when_off(monkeypatch):
+    # 1. DB 無効時はスレッドを立てず一切接続しない
+    called = []
+    disabled_reader = JvDbReader(JvDbConfig(enabled=False))
+    monkeypatch.setattr(disabled_reader, "_open_connection", lambda: called.append(1))
+    assert disabled_reader.start_prewarm(delay_sec=0.0) is None
+    assert disabled_reader.prewarm() is False
+    assert called == []
+
+    # 2. DB 有効だが接続失敗しても例外を外に漏らさない
+    failing_reader = JvDbReader(JvDbConfig(enabled=True), port_open_fn=lambda h, p: False)
+    t_fail = failing_reader.start_prewarm(delay_sec=0.0)
+    assert t_fail is not None
+    t_fail.join(timeout=2.0)
+    assert not t_fail.is_alive()
+
+    # 3. DB 有効で成功するとバックグラウンドで接続確立し、後続クエリが再利用する
+    conn = FakeConn([[_sample_ra_row()], [_sample_se_row()]])
+    opens = []
+    ok_reader = JvDbReader(JvDbConfig(enabled=True))
+    monkeypatch.setattr(ok_reader, "_open_connection", lambda: (opens.append(1), conn)[1])
+    t_ok = ok_reader.start_prewarm(delay_sec=0.0)
+    assert t_ok is not None
+    t_ok.join(timeout=2.0)
+    assert len(opens) == 1
+
+    res = ok_reader.get_race_cards(date(2026, 12, 20), "HANSHIN", 11, past_count=0)
+    assert len(res.races) == 1
+    assert len(opens) == 1  # プリウォーム済み接続を再利用
+    ok_reader.close()
+    assert conn.closed is True
 
 
 @pytest.fixture

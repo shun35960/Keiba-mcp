@@ -151,13 +151,56 @@ def test_jra_small_field_rules_for_place_and_wide():
     assert r_place6["hit_prob"] == pytest.approx(2 / 6, abs=1e-6)
     assert r_place6["breakeven_odds"] == pytest.approx(3.0, abs=1e-3)
 
-    # 8頭から1頭取消 → 7頭扱い（2着払い・再正規化）
+    # 8頭から1頭取消 → 発売開始時8頭基準のため複勝は3着払いのまま（確率は出走7頭で再正規化）
     p8 = {i: 1 / 8 for i in range(1, 9)}
     r_scratched = evaluate_bet_ev(win_probs=p8, bet_type="place", horses=[1], scratched_horses=[8])
     assert r_scratched["runner_count"] == 7
-    assert r_scratched["place_paid_count"] == 2
+    assert r_scratched["payout_field_size"] == 8
+    assert r_scratched["payout_field_size_source"] == "win_probs_total"
+    assert r_scratched["place_paid_count"] == 3
     assert r_scratched["normalized"] is True
-    assert r_scratched["hit_prob"] == pytest.approx(2 / 7, abs=1e-6)
+    assert r_scratched["hit_prob"] == pytest.approx(3 / 7, abs=1e-6)
+
+    # 8頭から1頭が「発売開始前」に取消された場合は initial_field_size=7 で2着払いを明示できる
+    r_pre_sale = evaluate_bet_ev(
+        win_probs=p8, bet_type="place", horses=[1], scratched_horses=[8], initial_field_size=7
+    )
+    assert r_pre_sale["runner_count"] == 7
+    assert r_pre_sale["payout_field_size"] == 7
+    assert r_pre_sale["payout_field_size_source"] == "explicit"
+    assert r_pre_sale["place_paid_count"] == 2
+    assert r_pre_sale["hit_prob"] == pytest.approx(2 / 7, abs=1e-6)
+
+    # 7頭（発売開始時）→ 2着払い、1頭取消で6頭出走になっても2着払い・確率は6頭計算
+    p7 = {i: 1 / 7 for i in range(1, 8)}
+    r_place7 = evaluate_bet_ev(win_probs=p7, bet_type="place", horses=[1], scratched_horses=[7])
+    assert r_place7["sold"] is True
+    assert r_place7["runner_count"] == 6
+    assert r_place7["payout_field_size"] == 7
+    assert r_place7["place_paid_count"] == 2
+    assert r_place7["hit_prob"] == pytest.approx(2 / 6, abs=1e-6)
+
+    # 5頭（発売開始時）から1頭取消で4頭出走 → 複勝は発売あり（2着払い）、確率は4頭で計算
+    p5 = {i: 1 / 5 for i in range(1, 6)}
+    r_place5_scratched = evaluate_bet_ev(win_probs=p5, bet_type="place", horses=[1], scratched_horses=[5])
+    assert r_place5_scratched["sold"] is True
+    assert r_place5_scratched["runner_count"] == 4
+    assert r_place5_scratched["payout_field_size"] == 5
+    assert r_place5_scratched["place_paid_count"] == 2
+    assert r_place5_scratched["hit_prob"] == pytest.approx(2 / 4, abs=1e-6)
+
+    # 4頭（発売開始時）から1頭取消で3頭出走 → ワイドは発売あり（3頭しかいないので任意の2頭が必ず3着内=1.0）
+    r_wide4_scratched = evaluate_bet_ev(win_probs=p4, bet_type="wide", horses=[1, 2], scratched_horses=[4])
+    assert r_wide4_scratched["sold"] is True
+    assert r_wide4_scratched["runner_count"] == 3
+    assert r_wide4_scratched["payout_field_size"] == 4
+    assert r_wide4_scratched["hit_prob"] == pytest.approx(1.0, abs=1e-6)
+
+    # initial_field_size が実出走頭数未満または非正整数なら ValueError
+    with pytest.raises(ValueError):
+        evaluate_bet_ev(win_probs=p8, bet_type="place", horses=[1], initial_field_size=7)
+    with pytest.raises(ValueError):
+        evaluate_bet_ev(win_probs=p8, bet_type="place", horses=[1], initial_field_size=0)
 
 
 def test_ev_single_and_range_odds_and_validation():
@@ -272,6 +315,34 @@ async def test_mcp_model_predictions_and_bet_ev_end_to_end(tmp_path):
             assert sc["expected_value_max"] == pytest.approx(sc["hit_prob"] * 4.2, abs=1e-3)
             assert len(sc["selected_horses"]) == 2
             assert sc["selected_horses"][0]["p_place"] == pytest.approx(0.55)
+
+            # 2b. 8頭CSVから1頭取消の複勝（発売開始時8頭基準で3着払い維持）＋明示指定で7頭2着払い
+            ev_place_scratched = await client.call_tool(
+                "get_bet_ev",
+                {"race_id": "20261220-HANSHIN-11", "bet_type": "place", "horses": [1], "scratched_horses": [8]},
+            )
+            assert not ev_place_scratched.is_error
+            sc_p = ev_place_scratched.structured_content
+            assert sc_p["runner_count"] == 7
+            assert sc_p["payout_field_size"] == 8
+            assert sc_p["payout_field_size_source"] == "csv_total_horses"
+            assert sc_p["place_paid_count"] == 3
+
+            ev_place_explicit = await client.call_tool(
+                "get_bet_ev",
+                {
+                    "race_id": "20261220-HANSHIN-11",
+                    "bet_type": "place",
+                    "horses": [1],
+                    "scratched_horses": [8],
+                    "initial_field_size": 7,
+                },
+            )
+            assert not ev_place_explicit.is_error
+            sc_pe = ev_place_explicit.structured_content
+            assert sc_pe["payout_field_size"] == 7
+            assert sc_pe["payout_field_size_source"] == "explicit"
+            assert sc_pe["place_paid_count"] == 2
 
             # 3. 予測が無い日の EV 照会 → available=False
             ev_missing = await client.call_tool(

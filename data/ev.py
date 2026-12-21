@@ -3,9 +3,13 @@
 純粋関数で構成し、DB やファイルに依存せず単体テストできる。
 
 JRA 発売・払戻ルール:
-- 複勝（place）: 出走 8 頭以上で 3 着まで払戻、5〜7 頭で 2 着まで払戻、4 頭以下は発売なし
-- ワイド（wide）: 出走 4 頭以上で発売（3 着以内 2 頭）、3 頭以下は発売なし
-- 頭数判定は、取消・除外を除いた有効出走頭数（確率テーブル上の有効馬数）を基準とする
+- 複勝（place）: 発売開始時 8 頭以上で 3 着まで払戻、5〜7 頭で 2 着まで払戻、4 頭以下は発売なし
+- ワイド（wide）: 発売開始時 4 頭以上で発売（3 着以内 2 頭）、3 頭以下は発売なし
+- 払戻頭数・発売有無の判定は **発売開始時の頭数**（JRA ルール）を基準とする。
+  - 任意引数 ``initial_field_size`` が指定されていればそれを採用する。
+  - 未指定時は取消除外前の入力総頭数（予測 CSV 記載の全頭数 ``len(win_probs)``）を発売開始時頭数とみなす。
+  - 限界: 予測 CSV 生成前や発売開始前の取消・除外は区別できないため、該当ケースでは ``initial_field_size`` を明示指定する。
+- Plackett-Luce 的中確率自体は取消・除外を除いた実出走馬（``runner_count``）のみで正規化して算出する。
 """
 
 from __future__ import annotations
@@ -60,11 +64,11 @@ def normalize_win_probs(
     return norm, needs_norm, raw_sum
 
 
-def place_paid_slots(runner_count: int) -> int:
-    """JRA 複勝の払戻対象着順数。8頭以上=3、5〜7頭=2、4頭以下=0（発売なし）。"""
-    if runner_count >= 8:
+def place_paid_slots(initial_field_size: int) -> int:
+    """JRA 複勝の払戻対象着順数（発売開始時頭数基準）。8頭以上=3、5〜7頭=2、4頭以下=0（発売なし）。"""
+    if initial_field_size >= 8:
         return 3
-    if runner_count >= 5:
+    if initial_field_size >= 5:
         return 2
     return 0
 
@@ -161,8 +165,13 @@ def evaluate_bet_ev(
     odds: float | None = None,
     odds_max: float | None = None,
     scratched_horses: list[int] | set[int] | None = None,
+    initial_field_size: int | None = None,
 ) -> dict[str, Any]:
-    """勝率辞書から複勝・ワイドの PL 的中確率・損益分岐オッズ・期待値を計算する。"""
+    """勝率辞書から複勝・ワイドの PL 的中確率・損益分岐オッズ・期待値を計算する。
+
+    払戻頭数・発売有無は JRA ルールに従い発売開始時頭数（``initial_field_size``、未指定時は
+    取消除外前の ``len(win_probs)``）で判定し、PL 確率自体は取消除外後の実出走馬（``runner_count``）で計算する。
+    """
     bt = bet_type if isinstance(bet_type, BetType) else parse_bet_type(str(bet_type))
     if bt not in SUPPORTED_EV_BET_TYPES:
         raise ValueError("期待値計算（get_bet_ev）で対応している券種は place（複勝）と wide（ワイド）のみです。")
@@ -185,6 +194,10 @@ def evaluate_bet_ev(
             raise ValueError("odds_max は odds 以上の数で指定してください。")
         odds_max = float(odds_max)
 
+    if initial_field_size is not None:
+        if not isinstance(initial_field_size, int) or isinstance(initial_field_size, bool) or initial_field_size <= 0:
+            raise ValueError("initial_field_size は正の整数で指定してください。")
+
     scratched_set = set(scratched_horses or ())
     for h in horses:
         if h in scratched_set:
@@ -196,6 +209,18 @@ def evaluate_bet_ev(
             raise ValueError(f"指定された馬番 {h} は対象レースの予測データに存在しません。")
 
     runner_count = len(norm_probs)
+    if initial_field_size is not None:
+        if initial_field_size < runner_count:
+            raise ValueError(
+                f"initial_field_size（{initial_field_size}）は実出走頭数（{runner_count}）以上で指定してください。"
+            )
+        payout_field_size = initial_field_size
+        payout_field_size_source = "explicit"
+    else:
+        # 発売開始時頭数が明示されない場合は、取消除外前の総頭数（予測 CSV の全馬数）を発売開始時頭数とみなす
+        payout_field_size = len(win_probs)
+        payout_field_size_source = "win_probs_total"
+
     norm_horses = list(normalize_horses(bt, horses))
     combo = combination_key(bt, norm_horses)
 
@@ -205,6 +230,8 @@ def evaluate_bet_ev(
         "horses": norm_horses,
         "combination": combo,
         "runner_count": runner_count,
+        "payout_field_size": payout_field_size,
+        "payout_field_size_source": payout_field_size_source,
         "method": "plackett_luce_from_p_win",
         "normalized": normalized,
         "raw_p_win_sum": round(raw_sum, 6),
@@ -212,14 +239,21 @@ def evaluate_bet_ev(
     }
 
     notes: list[str] = [PL_APPROX_NOTE]
+    if payout_field_size_source == "explicit":
+        notes.append(f"払戻頭数・発売有無は指定された発売開始時頭数（{payout_field_size}頭）基準で判定しています。")
+    else:
+        notes.append(
+            f"払戻頭数・発売有無は取消除外前の総頭数（{payout_field_size}頭）を発売開始時頭数とみなして判定しています"
+            "（発売開始前の取消がある場合は initial_field_size を明示指定してください）。"
+        )
     if normalized:
         notes.append(f"有効馬の勝率合計が {raw_sum:.6f} だったため合計 1.0 に正規化して計算しました。")
 
     if bt is BetType.PLACE:
-        paid = place_paid_slots(runner_count)
+        paid = place_paid_slots(payout_field_size)
         base["place_paid_count"] = paid
         if paid == 0:
-            notes.append(f"出走 {runner_count} 頭のため JRA ルール上、複勝は発売対象外（5頭以上で発売）です。")
+            notes.append(f"発売開始時 {payout_field_size} 頭のため JRA ルール上、複勝は発売対象外（5頭以上で発売）です。")
             return {
                 **base,
                 "sold": False,
@@ -227,12 +261,18 @@ def evaluate_bet_ev(
                 "breakeven_odds": None,
                 "note": " ".join(notes),
             }
-        prob = pl_place_probabilities(norm_probs, top_k=paid)[norm_horses[0]]
+        effective_top_k = min(paid, runner_count)
+        prob = pl_place_probabilities(norm_probs, top_k=effective_top_k)[norm_horses[0]]
         if paid == 2:
-            notes.append(f"出走 {runner_count} 頭（5〜7頭）のため JRA ルールに従い 2 着払いとして計算しました。")
+            notes.append(f"発売開始時 {payout_field_size} 頭（5〜7頭）のため JRA ルールに従い 2 着払いとして計算しました。")
+        elif payout_field_size != runner_count:
+            notes.append(
+                f"取消後の実出走は {runner_count} 頭ですが、発売開始時 {payout_field_size} 頭基準のため"
+                f" {paid} 着払いのまま出走 {runner_count} 頭で確率を算出しました。"
+            )
     else:
-        if runner_count < 4:
-            notes.append(f"出走 {runner_count} 頭のため JRA ルール上、ワイドは発売対象外（4頭以上で発売）です。")
+        if payout_field_size < 4:
+            notes.append(f"発売開始時 {payout_field_size} 頭のため JRA ルール上、ワイドは発売対象外（4頭以上で発売）です。")
             return {
                 **base,
                 "sold": False,
@@ -241,6 +281,11 @@ def evaluate_bet_ev(
                 "note": " ".join(notes),
             }
         prob = pl_wide_probability(norm_probs, norm_horses[0], norm_horses[1])
+        if payout_field_size != runner_count:
+            notes.append(
+                f"取消後の実出走は {runner_count} 頭ですが、発売開始時 {payout_field_size} 頭基準で発売ありとし、"
+                f"出走 {runner_count} 頭で確率を算出しました。"
+            )
 
     breakeven = round(1.0 / prob, 3) if prob > 0.0 else None
     if prob == 0.0:

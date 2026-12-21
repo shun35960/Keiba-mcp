@@ -178,25 +178,107 @@ class ParsedRace:
 _BABA_COND_RE = re.compile(r"(稍重|不良|良|重)")
 
 
+def _is_dirt_surface(surface: str) -> bool:
+    """純粋なダート馬場かどうか（'芝→ダート' のような障害複合コースは芝優先とする）。"""
+    return ("ダ" in surface) and ("芝" not in surface)
+
+
+def _is_turf_surface(surface: str) -> bool:
+    """純粋な芝馬場かどうか。"""
+    return ("芝" in surface) and ("ダ" not in surface)
+
+
+def _extract_baba_value(node: Tag | None) -> str:
+    if node is None:
+        return ""
+    m = _BABA_COND_RE.search(_text(node))
+    return m.group(1) if m else ""
+
+
+def parse_meeting_track_conditions(html: str) -> dict[str, str]:
+    """開催場のレース一覧ページ（pw01drl）等から芝・ダート別の馬場状態を取り出す。
+
+    JRA 公式 HTML ではダートのクラス名が ``li.durt``（スペルゆれ）のため ``li.durt`` / ``li.dirt`` の両方を見る。
+    取得できた馬場種別だけ ``{"芝": "良", "ダート": "稍重"}`` のように返す。
+    """
+    soup = _soup(html)
+    containers = soup.select("div.opt, .baba, .baba_line, .cell.baba")
+    out: dict[str, str] = {}
+    for box in containers:
+        if "芝" not in out:
+            turf = _extract_baba_value(box.select_one("li.turf"))
+            if turf:
+                out["芝"] = turf
+        if "ダート" not in out:
+            dirt = _extract_baba_value(box.select_one("li.durt, li.dirt"))
+            if dirt:
+                out["ダート"] = dirt
+        if "芝" in out and "ダート" in out:
+            break
+    return out
+
+
+def pick_meeting_track_condition(conditions: dict[str, str], surface: str) -> str:
+    """場ごとの芝/ダート馬場辞書から、レースの馬場種別に一致する馬場状態だけを返す。
+
+    芝の馬場をダートへ、ダートの馬場を芝へ流用しない。
+    障害（'障害' や '芝→ダート'）は JRA / JV-Data の慣例に合わせ芝優先・無ければダートを返す。
+    """
+    if not conditions:
+        return ""
+    if _is_dirt_surface(surface):
+        return conditions.get("ダート", "")
+    if _is_turf_surface(surface):
+        return conditions.get("芝", "")
+    return conditions.get("芝") or conditions.get("ダート", "")
+
+
 def _parse_track_condition(header: Tag, surface: str) -> str:
-    """見出し内の馬場状態（良/稍重/重/不良）を取得する。無ければ空文字。"""
+    """見出し内の馬場状態（良/稍重/重/不良）を取得する。無ければ空文字。
+
+    芝とダートを取り違えないよう、対象外の馬場種別しか記載がない場合は空文字を返す。
+    """
     baba = header.select_one(".baba, .baba_line, .cell.baba")
     if baba is None:
         return ""
-    # 芝・ダート別の li（例: li.turf / li.dirt）があればレースの馬場種別を優先
-    want_dirt = "ダ" in surface
-    preferred = baba.select_one("li.dirt") if want_dirt else baba.select_one("li.turf")
-    if preferred is not None:
-        m = _BABA_COND_RE.search(_text(preferred))
-        if m:
-            return m.group(1)
-    raw = _text(baba)
+    want_dirt = _is_dirt_surface(surface)
+    want_turf = _is_turf_surface(surface)
+
+    turf_li = baba.select_one("li.turf")
+    dirt_li = baba.select_one("li.durt, li.dirt")
     if want_dirt:
+        if dirt_li is not None:
+            return _extract_baba_value(dirt_li)
+        raw = _text(baba)
         m = re.search(r"ダ(?:ート)?\s*[:：]?\s*(稍重|不良|良|重)", raw)
         if m:
             return m.group(1)
-    else:
+        # 芝の表記しかない見出しをダートに流用しない
+        if turf_li is not None or "芝" in raw:
+            return ""
+        m = _BABA_COND_RE.search(raw)
+        return m.group(1) if m else ""
+
+    if want_turf:
+        if turf_li is not None:
+            return _extract_baba_value(turf_li)
+        raw = _text(baba)
         m = re.search(r"芝\s*[:：]?\s*(稍重|不良|良|重)", raw)
+        if m:
+            return m.group(1)
+        # ダートの表記しかない見出しを芝に流用しない
+        if dirt_li is not None or "ダ" in raw:
+            return ""
+        m = _BABA_COND_RE.search(raw)
+        return m.group(1) if m else ""
+
+    # 障害・種別不明は芝優先、無ければダート
+    cond = _extract_baba_value(turf_li) or _extract_baba_value(dirt_li)
+    if cond:
+        return cond
+    raw = _text(baba)
+    for pat in (r"芝\s*[:：]?\s*(稍重|不良|良|重)", r"ダ(?:ート)?\s*[:：]?\s*(稍重|不良|良|重)"):
+        m = re.search(pat, raw)
         if m:
             return m.group(1)
     m = _BABA_COND_RE.search(raw)

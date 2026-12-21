@@ -15,6 +15,7 @@ import socket
 import subprocess
 import threading
 import time as _time
+import unicodedata
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time
 from typing import Any, Callable
@@ -49,8 +50,12 @@ class JvDbConnectionError(JvDbError):
 # JV-Data コード変換表（実データ確認済み＋JV-Data 標準の確実な範囲。未知コードは生値を保持）
 # --------------------------------------------------------------------------
 
-# 対象日に出馬表として採用する data_kubun（1:出走馬名表〜7:確定成績。9:中止 / 0:削除 / A,B:地方海外等は除外）
-ENTRY_DATA_KUBUN = ("1", "2", "3", "4", "5", "6", "7")
+# 対象日に出馬表として採用する data_kubun:
+#   1:出走馬名表〜7:確定成績 に加え、A/B（修正データ等）も採用する。
+#   jvd_ra_pk / jvd_se_pk は data_kubun を含まない UNIQUE 制約であり、
+#   かつ SQL で keibajo_code BETWEEN '01' AND '10'（JRA 10場）に限定しているため、
+#   重複行・確定/速報の混在・地方海外混入は起きない。9:中止 / 0:削除 は除外する。
+ENTRY_DATA_KUBUN = ("1", "2", "3", "4", "5", "6", "7", "A", "B")
 # 近走として採用する完了レースの data_kubun
 PAST_DATA_KUBUN = ("7", "A", "B")
 
@@ -538,11 +543,83 @@ def build_race(
 # --------------------------------------------------------------------------
 
 
+# JRA 出馬表の騎手名に付く減量記号（★4kg, ▲3kg, ◇2kg, △2kg, ☆1kg）
+_JOCKEY_ALLOWANCE_RE = re.compile(r"[▲△◇★☆]")
+_JOCKEY_INITIAL_RE = re.compile(r"^([A-Z]+)\.(.*)$")
+
+
 def _norm_person(name: str) -> str:
-    return re.sub(r"[\s\u3000]+", "", name or "")
+    """騎手名の比較用正規化（NFKC・減量記号除去・空白除去・中点→ピリオド・英字大文字化）。"""
+    s = unicodedata.normalize("NFKC", name or "")
+    s = _JOCKEY_ALLOWANCE_RE.sub("", s)
+    s = re.sub(r"[\s\u3000]+", "", s)
+    s = re.sub(r"[・･]+", ".", s)
+    return s.upper()
 
 
-def merge_today_diff(base_race: Race, jra_race: Race) -> tuple[Race, dict[str, Any]]:
+def _split_jockey_initial(norm: str) -> tuple[str, str]:
+    m = _JOCKEY_INITIAL_RE.match(norm)
+    if m:
+        return m.group(1), m.group(2)
+    return "", norm
+
+
+def classify_jockey_diff(base_jockey: str, jra_jockey: str) -> tuple[str, str]:
+    """DB（JV略称）と JRA 出馬表の騎手名差を分類する純粋関数。
+
+    Returns:
+        (classification, reason)
+        - ``"same"``: 記号・空白・全半角差のみで同一人物（変更なし）
+        - ``"notation_diff"``: JV 4文字略称・外国人イニシャル省略など明白な表記差（変更なし扱い、別リストに記録）
+        - ``"ambiguous_change"``: 3文字以上の包含はあるが明白ルール外（迷うケースは安全側＝変更として残し表記差可能性を付与）
+        - ``"change"``: 明確な騎手変更
+
+    判定ルールと限界:
+      - 両者にラテン文字イニシャルがあり不一致（例: M.デム vs C.デムーロ）の場合は必ず ``"change"``（兄弟別人の誤同一視防止）。
+      - 2文字以下の部分一致（同姓別人・1文字一致など）は一切同一視しない。
+      - 完全な騎手コード名寄せは行わないため、カタカナ表記ゆれ・旧姓等は ``"change"`` 側に残る場合がある。
+    """
+    a = _norm_person(base_jockey)
+    b = _norm_person(jra_jockey)
+    if not a or not b or a == b:
+        return "same", "exact_after_normalize"
+
+    init_a, body_a = _split_jockey_initial(a)
+    init_b, body_b = _split_jockey_initial(b)
+
+    # 両方にイニシャルがあり不一致なら別人（例: M.デム vs C.デムーロ）
+    if init_a and init_b and init_a != init_b:
+        return "change", "initial_mismatch"
+
+    # 1. 正規化文字列での JV 4文字切り詰め接頭辞一致（例: 吉村誠之 / 吉村誠之助, M.デム / M.デムーロ）
+    short_full, long_full = (a, b) if len(a) < len(b) else (b, a)
+    if len(short_full) == 4 and long_full.startswith(short_full):
+        return "notation_diff", "jv_4char_prefix"
+
+    # 2. 片方のみイニシャル付き（例: ルメール / C.ルメール, マーカン / T.マーカンド, プーシャ / A.プーシャン）
+    if bool(init_a) != bool(init_b) and body_a and body_b:
+        if body_a == body_b and len(body_a) >= 3:
+            return "notation_diff", "initial_omitted"
+        short_body, long_body = (body_a, body_b) if len(body_a) < len(body_b) else (body_b, body_a)
+        if len(short_body) == 4 and long_body.startswith(short_body):
+            return "notation_diff", "initial_omitted_4char_prefix"
+
+    # 3. 迷うケース: 3文字以上の包含関係があるが明白な JV 4文字ルール外 → 変更として残し表記差可能性を付与
+    if body_a and body_b:
+        short_body, long_body = (body_a, body_b) if len(body_a) < len(body_b) else (body_b, body_a)
+        if len(short_body) >= 3 and short_body in long_body:
+            return "ambiguous_change", "partial_substring_3plus"
+
+    return "change", "different_jockey"
+
+
+def merge_today_diff(
+    base_race: Race,
+    jra_race: Race,
+    *,
+    track_condition_source: str = "",
+    track_condition_from_race: str = "",
+) -> tuple[Race, dict[str, Any]]:
     """DB 版の Race を土台に、JRA 版から当日差分5項目だけを重ねる純粋関数。
 
     重ねる項目:
@@ -550,7 +627,7 @@ def merge_today_diff(base_race: Race, jra_race: Race) -> tuple[Race, dict[str, A
       2. 馬体重 (Horse.horse_weight)
       3. 馬体重増減 (Horse.horse_weight_diff)
       4. 取消/除外 (Horse.scratched)
-      5. 騎手変更 (Horse.jockey — 空白差を無視して異なる場合のみ)
+      5. 騎手変更 (Horse.jockey — 減量記号・JV4文字略称等の明白な表記差は別リストに分離)
 
     土台（馬名・枠番・性齢・斤量・調教師・血統・近走・レース名・距離・発走時刻等）は DB の値を維持する。
     """
@@ -558,6 +635,7 @@ def merge_today_diff(base_race: Race, jra_race: Race) -> tuple[Race, dict[str, A
     weights_updated = 0
     scratched_added: list[int] = []
     jockey_changes: list[dict[str, Any]] = []
+    jockey_notation_diffs: list[dict[str, Any]] = []
     merged_horses: list[Horse] = []
 
     for h in base_race.horses:
@@ -576,9 +654,25 @@ def merge_today_diff(base_race: Race, jra_race: Race) -> tuple[Race, dict[str, A
             scratched_added.append(h.number)
 
         new_jockey = h.jockey
-        if jh.jockey and _norm_person(jh.jockey) != _norm_person(h.jockey):
-            jockey_changes.append({"number": h.number, "from": h.jockey, "to": jh.jockey})
-            new_jockey = jh.jockey
+        if jh.jockey:
+            kind, reason = classify_jockey_diff(h.jockey, jh.jockey)
+            if kind == "change":
+                jockey_changes.append({"number": h.number, "from": h.jockey, "to": jh.jockey})
+                new_jockey = jh.jockey
+            elif kind == "ambiguous_change":
+                jockey_changes.append(
+                    {
+                        "number": h.number,
+                        "from": h.jockey,
+                        "to": jh.jockey,
+                        "possible_notation_diff": True,
+                    }
+                )
+                new_jockey = jh.jockey
+            elif kind == "notation_diff":
+                jockey_notation_diffs.append(
+                    {"number": h.number, "from": h.jockey, "to": jh.jockey, "reason": reason}
+                )
 
         merged_horses.append(
             replace(
@@ -592,14 +686,25 @@ def merge_today_diff(base_race: Race, jra_race: Race) -> tuple[Race, dict[str, A
 
     new_cond = jra_race.track_condition or base_race.track_condition
     track_cond_updated = bool(jra_race.track_condition and jra_race.track_condition != base_race.track_condition)
+    if jra_race.track_condition:
+        resolved_source = track_condition_source or "jra"
+    elif base_race.track_condition:
+        resolved_source = "db"
+    else:
+        resolved_source = "missing"
     merged = replace(base_race, horses=tuple(merged_horses), track_condition=new_cond)
     summary: dict[str, Any] = {
         "track_condition": new_cond,
         "track_condition_updated": track_cond_updated,
+        "track_condition_status": "obtained" if new_cond else "missing",
+        "track_condition_source": resolved_source,
         "weights_updated": weights_updated,
         "scratched_added": scratched_added,
         "jockey_changes": jockey_changes,
+        "jockey_notation_diffs": jockey_notation_diffs,
     }
+    if track_condition_from_race and resolved_source == "course_surface_detail":
+        summary["track_condition_from_race"] = track_condition_from_race
     return merged, summary
 
 
@@ -619,7 +724,7 @@ FROM jvd_ra
 WHERE kaisai_nen = %s
   AND kaisai_tsukihi = %s
   AND keibajo_code BETWEEN '01' AND '10'
-  AND data_kubun IN ('1','2','3','4','5','6','7')
+  AND data_kubun IN ('1','2','3','4','5','6','7','A','B')
 ORDER BY keibajo_code, race_bango
 """
 
@@ -638,7 +743,7 @@ WHERE se.kaisai_nen = %s
   AND se.kaisai_tsukihi = %s
   AND se.keibajo_code = ANY(%s)
   AND se.race_bango = ANY(%s)
-  AND se.data_kubun IN ('1','2','3','4','5','6','7')
+  AND se.data_kubun IN ('1','2','3','4','5','6','7','A','B')
 ORDER BY se.keibajo_code, se.race_bango, se.umaban, se.ketto_toroku_bango
 """
 
@@ -719,9 +824,12 @@ class JvDbReader:
         self._sleep_fn = sleep_fn
         self._lock = threading.Lock()
         self._conn: Any = None
+        self._prewarm_stop = threading.Event()
+        self._prewarm_thread: threading.Thread | None = None
 
     def close(self) -> None:
         """保持している読み取り専用接続を閉じる。"""
+        self._prewarm_stop.set()
         with self._lock:
             if self._conn is not None:
                 try:
@@ -729,6 +837,41 @@ class JvDbReader:
                 except Exception:
                     pass
                 self._conn = None
+
+    def prewarm(self) -> bool:
+        """読み取り専用接続を事前に確立する。失敗しても例外を送出せず False を返す。"""
+        if not self.config.enabled or self._prewarm_stop.is_set():
+            return False
+        with self._lock:
+            if self._prewarm_stop.is_set():
+                return False
+            try:
+                self._get_reusable_connection()
+                return True
+            except Exception as e:
+                logger.warning("jv_db prewarm skipped/failed: %s", type(e).__name__)
+                self._conn = None
+                return False
+
+    def start_prewarm(self, *, delay_sec: float = 0.3) -> threading.Thread | None:
+        """常駐サーバ起動を遅らせないようバックグラウンド daemon スレッドでプリウォームを開始する。
+
+        DB 無効設定時はスレッドを立てず一切接続しない。失敗してもプロセスを落とさない。
+        短い遅延（既定 0.3 秒）を置くことで list-tools 等の短命プロセスでの不要な SSH 起動も抑える。
+        """
+        if not self.config.enabled:
+            return None
+        self._prewarm_stop.clear()
+
+        def _worker() -> None:
+            if delay_sec > 0 and self._prewarm_stop.wait(delay_sec):
+                return
+            self.prewarm()
+
+        t = threading.Thread(target=_worker, name="jv-db-prewarm", daemon=True)
+        self._prewarm_thread = t
+        t.start()
+        return t
 
     def _ensure_tunnel(self) -> None:
         if self._port_open_fn(self.config.host, self.config.port):

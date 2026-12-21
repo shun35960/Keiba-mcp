@@ -44,6 +44,8 @@ tunnel_script = ""
 ssh_host = ""
 ssh_config = ""
 remote_env_path = ""
+# サーバローカル実行時など、ローカル .env ファイルから直接読む場合のパス（任意・config.toml 基準の相対可。指定時は SSH しない）
+# local_env_path = ""
 
 [model]
 # モデル予測 CSV（<YYYY-MM-DD>_predictions.csv と <YYYY-MM-DD>_run.json）の置き場。空なら無効

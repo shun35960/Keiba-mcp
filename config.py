@@ -43,6 +43,7 @@ class JvDbConfig:
     ssh_host: str = ""
     ssh_config: Path | None = None
     remote_env_path: str = ""
+    local_env_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -159,7 +160,7 @@ def load_config(path: str | os.PathLike | None = None) -> AppConfig:
     if "password" in jv or "postgres_password" in jv:
         raise ValueError(
             "config.toml: data.jv_db にパスワードは書けません。"
-            "remote_env_path から都度取得する設定を使ってください"
+            "remote_env_path または local_env_path から都度取得する設定を使ってください"
         )
     jv_port = jv.get("port", 15432)
     if not isinstance(jv_port, int) or isinstance(jv_port, bool) or not 1 <= jv_port <= 65535:
@@ -169,6 +170,7 @@ def load_config(path: str | os.PathLike | None = None) -> AppConfig:
         raise ValueError("config.toml: data.jv_db.connect_timeout_sec は正の整数で指定してください")
     tunnel_raw = str(jv.get("tunnel_script", "") or "").strip()
     ssh_cfg_raw = str(jv.get("ssh_config", "") or "").strip()
+    local_env_raw = str(jv.get("local_env_path", "") or "").strip()
     jv_db_cfg = JvDbConfig(
         enabled=bool(jv.get("enabled", False)),
         host=str(jv.get("host", "127.0.0.1") or "127.0.0.1").strip(),
@@ -178,6 +180,7 @@ def load_config(path: str | os.PathLike | None = None) -> AppConfig:
         ssh_host=str(jv.get("ssh_host", "") or "").strip(),
         ssh_config=_relative_to(p.parent, ssh_cfg_raw) if ssh_cfg_raw else None,
         remote_env_path=str(jv.get("remote_env_path", "") or "").strip(),
+        local_env_path=_relative_to(p.parent, local_env_raw) if local_env_raw else None,
     )
 
     model_raw = raw.get("model", {})

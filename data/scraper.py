@@ -19,6 +19,7 @@ from typing import Callable
 import httpx
 
 from data import jra_parse as P
+from data.curl_transport import CurlTransport
 from data.base import DataSource
 from models import BetType, Race, RaceResult, canonical_race_id, make_race_id, parse_race_id
 
@@ -65,7 +66,10 @@ class JraFetcher:
             base_url=BASE_URL,
             headers={"User-Agent": user_agent},
             timeout=timeout,
-            transport=transport,
+            # 既定は curl で通信する（Python の TLS では JRA の Akamai に 403 で拒否されるため）
+            transport=transport if transport is not None else CurlTransport(default_timeout=timeout),
+            # 環境変数のプロキシは curl が読む。httpx が読むとプロキシ用の別経路ができて curl を通らなくなる
+            trust_env=False,
         )
         self._db = sqlite3.connect(str(cache_path), check_same_thread=False)
         self._db.execute(

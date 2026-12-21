@@ -20,3 +20,7 @@ captures/
 
 # netkeiba の補助データ（私的利用に限る。リポジトリに入れない）
 insights/
+
+# 実行時・運用側の作業ファイル（リポジトリに入れない）
+armed/
+.cc-progress*.md

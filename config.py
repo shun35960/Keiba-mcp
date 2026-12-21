@@ -34,6 +34,24 @@ class GuardConfig:
 
 
 @dataclass(frozen=True)
+class JvDbConfig:
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = 15432
+    connect_timeout_sec: int = 10
+    tunnel_script: Path | None = None
+    ssh_host: str = ""
+    ssh_config: Path | None = None
+    remote_env_path: str = ""
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    predictions_dir: Path | None = None
+    infer_command_hint: str = ""
+
+
+@dataclass(frozen=True)
 class AppConfig:
     guard: GuardConfig
     data_source: str
@@ -63,6 +81,8 @@ class AppConfig:
     netkeiba_cache_path: Path = Path("netkeiba_cache.sqlite")
     netkeiba_request_interval: float = NETKEIBA_MIN_INTERVAL
     netkeiba_user_agent: str = "keiba-mcp (personal use)"
+    jv_db: JvDbConfig = field(default_factory=JvDbConfig)
+    model: ModelConfig = field(default_factory=ModelConfig)
 
 
 def _positive_int(section: dict, key: str) -> int:
@@ -135,6 +155,38 @@ def load_config(path: str | os.PathLike | None = None) -> AppConfig:
     if not isinstance(nk_interval, (int, float)) or isinstance(nk_interval, bool) or nk_interval < NETKEIBA_MIN_INTERVAL:
         raise ValueError("config.toml: data.netkeiba.request_interval_sec は 3 秒以上で指定してください（通信制限を避けるため）")
 
+    jv = data.get("jv_db", {})
+    if "password" in jv or "postgres_password" in jv:
+        raise ValueError(
+            "config.toml: data.jv_db にパスワードは書けません。"
+            "remote_env_path から都度取得する設定を使ってください"
+        )
+    jv_port = jv.get("port", 15432)
+    if not isinstance(jv_port, int) or isinstance(jv_port, bool) or not 1 <= jv_port <= 65535:
+        raise ValueError("config.toml: data.jv_db.port は 1〜65535 の整数で指定してください")
+    jv_timeout = jv.get("connect_timeout_sec", 10)
+    if not isinstance(jv_timeout, int) or isinstance(jv_timeout, bool) or jv_timeout <= 0:
+        raise ValueError("config.toml: data.jv_db.connect_timeout_sec は正の整数で指定してください")
+    tunnel_raw = str(jv.get("tunnel_script", "") or "").strip()
+    ssh_cfg_raw = str(jv.get("ssh_config", "") or "").strip()
+    jv_db_cfg = JvDbConfig(
+        enabled=bool(jv.get("enabled", False)),
+        host=str(jv.get("host", "127.0.0.1") or "127.0.0.1").strip(),
+        port=jv_port,
+        connect_timeout_sec=jv_timeout,
+        tunnel_script=_relative_to(p.parent, tunnel_raw) if tunnel_raw else None,
+        ssh_host=str(jv.get("ssh_host", "") or "").strip(),
+        ssh_config=_relative_to(p.parent, ssh_cfg_raw) if ssh_cfg_raw else None,
+        remote_env_path=str(jv.get("remote_env_path", "") or "").strip(),
+    )
+
+    model_raw = raw.get("model", {})
+    pred_dir_raw = str(model_raw.get("predictions_dir", "") or "").strip()
+    model_cfg = ModelConfig(
+        predictions_dir=_relative_to(p.parent, pred_dir_raw) if pred_dir_raw else None,
+        infer_command_hint=str(model_raw.get("infer_command_hint", "") or "").strip(),
+    )
+
     cred = raw.get("credentials", {})
     provider = cred.get("provider", "bitwarden")
     if provider not in ("bitwarden", "env"):
@@ -202,4 +254,6 @@ def load_config(path: str | os.PathLike | None = None) -> AppConfig:
         netkeiba_cache_path=_relative_to(p.parent, nk.get("cache_path", "netkeiba_cache.sqlite")),
         netkeiba_request_interval=float(nk_interval),
         netkeiba_user_agent=str(nk.get("user_agent", "keiba-mcp (personal use)")),
+        jv_db=jv_db_cfg,
+        model=model_cfg,
     )

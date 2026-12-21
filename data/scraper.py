@@ -140,7 +140,7 @@ class JraDataSource(DataSource):
         return P.parse_race_links(self._race_list(m)).get(k.number)
 
     @staticmethod
-    def _to_race(course: str, pr: P.ParsedRace, grade: str = "") -> Race:
+    def _to_race(course: str, pr: P.ParsedRace, grade: str = "", track_condition: str = "") -> Race:
         return Race(
             race_id=make_race_id(pr.date, course, pr.number),
             date=pr.date,
@@ -154,6 +154,7 @@ class JraDataSource(DataSource):
             horses=tuple(pr.horses),
             race_class=pr.race_class,
             grade=grade,
+            track_condition=pr.track_condition or track_condition,
         )
 
     @staticmethod
@@ -175,9 +176,17 @@ class JraDataSource(DataSource):
             if des is None:
                 continue
             links = P.parse_race_links(race_list)
+            # 全レース出馬表（pw01des）には馬場状態要素が無いため、同じ開催のレース一覧（pw01drl）から
+            # 芝・ダート別の馬場状態を取り出してレースの馬場種別に応じて補完する（追加 HTTP アクセス 0 回）
+            meeting_conds = P.parse_meeting_track_conditions(race_list)
             html = self.f.get(m.path, des.group(0), ttl=TTL_CARD)
             races.extend(
-                self._to_race(m.course, pr, links.get(pr.number, {}).get("grade", ""))
+                self._to_race(
+                    m.course,
+                    pr,
+                    links.get(pr.number, {}).get("grade", ""),
+                    P.pick_meeting_track_condition(meeting_conds, pr.surface),
+                )
                 for pr in P.parse_race_cards(html)
             )
         return sorted(races, key=lambda r: (r.course, r.number))

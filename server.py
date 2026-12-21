@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import re
 import secrets
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta
 from typing import Any, Callable
 
@@ -21,6 +21,9 @@ from mcp.server.mcpserver import MCPServer
 
 from config import AppConfig, load_config
 from data.base import DataSource
+from data.ev import evaluate_bet_ev
+from data.jv_db import JvDbConnectionError, JvDbReader, merge_today_diff
+from data.model_predictions import ModelPredictionSource
 from data.supplement import FileSupplementSource, SupplementSource
 from db import Database
 from guard import CLOSE_BEFORE_POST, Guard, GuardRejection
@@ -78,6 +81,8 @@ def _race_summary(race: Race, *, with_horses: bool, with_past: bool = False) -> 
     }
     if race.grade:
         d["grade"] = race.grade
+    if race.track_condition:
+        d["track_condition"] = race.track_condition
     if with_horses:
         d["horses"] = [_horse_dict(h, with_past=with_past) for h in race.horses]
     return d
@@ -93,6 +98,15 @@ def _race_id_summary(race_id: str) -> dict[str, Any]:
     return {"race_id": race_id, "course": k.course, "race_number": k.number, "date": k.date.isoformat()}
 
 
+def _surface_bucket(surface: str) -> str:
+    """馬場状態の場×馬場種別キャッシュ用キー。芝とダートを厳格に分離する。"""
+    if "ダ" in surface and "芝" not in surface:
+        return "dirt"
+    if "芝" in surface and "ダ" not in surface:
+        return "turf"
+    return "obstacle"
+
+
 class KeibaService:
     """MCP ツールの中身。MCP から切り離してテストできるようにしている。"""
 
@@ -105,10 +119,14 @@ class KeibaService:
         db: Database,
         clock: Callable[[], datetime] | None = None,
         supplement: SupplementSource | None = None,
+        jv_db: JvDbReader | None = None,
+        model_predictions: ModelPredictionSource | None = None,
     ):
         self.config = config
         self.data = data
         self.supplement = supplement  # 読むのは get_race_insights だけ。投票の経路では使わない
+        self.jv_db = jv_db  # 読むのは get_race_card だけ。投票・オッズ・結果の経路では使わない
+        self.model_predictions = model_predictions  # 読むのは get_model_predictions / get_bet_ev だけ
         self.voter = voter
         self.db = db
         self.guard = Guard(config.guard, db)
@@ -122,7 +140,13 @@ class KeibaService:
     # ------------------------------------------------------------------ 出馬表・オッズ
 
     def get_race_card(
-        self, race_date: str, course: str | None = None, race_number: int | None = None
+        self,
+        race_date: str,
+        course: str | None = None,
+        race_number: int | None = None,
+        past_count: int | str | None = None,
+        source: str | None = None,
+        today_diff: bool = False,
     ) -> dict[str, Any]:
         try:
             d = date.fromisoformat(race_date)
@@ -130,15 +154,241 @@ class KeibaService:
             raise ValueError(f"date '{race_date}' が不正です。YYYY-MM-DD 形式で指定してください。") from None
         if race_number is not None and not 1 <= race_number <= 12:
             raise ValueError("race_number は 1〜12 で指定してください。")
+
+        # 近走件数: None は race_number ありで4件・なしで0件、-1 または "all" で全走
+        if past_count is None:
+            effective_past = 4 if race_number is not None else 0
+        elif isinstance(past_count, str) and past_count.strip().lower() == "all":
+            effective_past = -1
+        elif isinstance(past_count, int) and not isinstance(past_count, bool) and past_count >= -1:
+            effective_past = past_count
+        else:
+            raise ValueError("past_count は -1（全走）または 0 以上の整数で指定してください。")
+        with_past = effective_past != 0
+
+        # 取得元の選択
+        if source is None:
+            chosen = "jv_db" if self.jv_db is not None else self.config.data_source
+        else:
+            s = str(source).strip().lower()
+            if s in ("jv_db", "db"):
+                if self.jv_db is None:
+                    raise ValueError("DB リーダー（data.jv_db）が設定で有効になっていません。")
+                chosen = "jv_db"
+            elif s == "jra":
+                if self.config.data_source == "dummy":
+                    raise ValueError("現在の設定（data.source = 'dummy'）では JRA 取得元を利用できません。")
+                chosen = "jra"
+            elif s == "dummy":
+                if self.config.data_source != "dummy":
+                    raise ValueError("現在の設定では dummy 取得元を利用できません。")
+                chosen = "dummy"
+            else:
+                raise ValueError(f"source '{source}' は不明です。'jv_db' または 'jra' を指定してください。")
+
+        if chosen == "jv_db":
+            assert self.jv_db is not None
+            res = self.jv_db.get_race_cards(d, course, race_number, past_count=effective_past)
+            if not res.in_db:
+                return {
+                    "date": d.isoformat(),
+                    "source": "jv_db",
+                    "in_db": False,
+                    "data_created_date": "",
+                    "races": [],
+                    "note": (
+                        f"{d.isoformat()} の出馬表は DB（JV-Data）にまだありません。"
+                        "JRA の出馬表は通常、開催前日の昼頃に配信され、夕方以降に DB へ取り込まれます。"
+                        "JRA 公式サイトから直接取得する場合は source='jra' を明示指定してください。"
+                    ),
+                }
+            if not res.races:
+                return {
+                    "date": d.isoformat(),
+                    "source": "jv_db",
+                    "in_db": True,
+                    "data_created_date": "",
+                    "races": [],
+                    "note": (
+                        f"{d.isoformat()} の開催データは DB にありますが、"
+                        "指定された条件（course / race_number）に該当するレースはありませんでした。"
+                    ),
+                }
+
+            races = list(res.races)
+            notes: list[str] = []
+            today_diff_info: dict[str, Any] | None = None
+
+            if today_diff:
+                today = self.clock().date()
+                if d < today:
+                    msg = (
+                        f"対象日（{d.isoformat()}）は過去日のため、JRA 当日差分の重ね合わせは行いませんでした"
+                        "（JRA の過去ページは結果中心で出馬表差分として不適切なため）。DB 版を返しています。"
+                    )
+                    today_diff_info = {"applied": False, "status": "skipped_past_date", "note": msg}
+                    notes.append(msg)
+                elif d > today:
+                    msg = (
+                        f"対象日（{d.isoformat()}）は開催当日ではないため、"
+                        "JRA 当日差分の取得をスキップして DB 版を返しています。"
+                    )
+                    today_diff_info = {"applied": False, "status": "skipped_future_date", "note": msg}
+                    notes.append(msg)
+                else:
+                    try:
+                        cond_sources: dict[str, tuple[str, str]] = {}
+                        if len(races) == 1:
+                            jra_one = self.data.get_race(races[0].race_id)
+                            jra_map = {jra_one.race_id: jra_one} if jra_one is not None else {}
+                            if jra_one is not None and jra_one.track_condition:
+                                cond_sources[jra_one.race_id] = ("race_detail", "")
+                        else:
+                            jra_map = {r.race_id: r for r in self.data.get_races(d, course)}
+                            for rid, jr in jra_map.items():
+                                if jr.track_condition:
+                                    cond_sources[rid] = ("meeting_race_list", "")
+
+                            # レース一覧経由でも馬場が取れなかった (場, 馬場種別) だけ、
+                            # 既存のキャッシュ・間隔制限経由で代表1レースの詳細ページから補完する
+                            # （芝とダートは別キーで管理し、絶対に相互流用しない）
+                            missing_groups: dict[tuple[str, str], list[Race]] = {}
+                            for r in races:
+                                jr = jra_map.get(r.race_id)
+                                if jr is None or jr.track_condition or r.track_condition:
+                                    continue
+                                missing_groups.setdefault((r.course, _surface_bucket(r.surface)), []).append(r)
+
+                            for group in missing_groups.values():
+                                # 発走済みレースでは JRA 詳細ページの馬場表示が消えることがあるため、後半レースを優先
+                                rep = max(group, key=lambda x: x.number)
+                                try:
+                                    detail = self.data.get_race(rep.race_id)
+                                except Exception:
+                                    logger.warning("today_diff fallback detail fetch failed for %s", rep.race_id)
+                                    continue
+                                if detail is None or not detail.track_condition:
+                                    continue
+                                jra_map[rep.race_id] = detail
+                                cond_sources[rep.race_id] = ("race_detail", "")
+                                for other in group:
+                                    if other.race_id == rep.race_id:
+                                        continue
+                                    jra_map[other.race_id] = replace(
+                                        jra_map[other.race_id],
+                                        track_condition=detail.track_condition,
+                                    )
+                                    cond_sources[other.race_id] = ("course_surface_detail", rep.race_id)
+                    except Exception:
+                        logger.exception("today_diff JRA fetch failed for %s", d)
+                        msg = "JRA からの当日差分取得に失敗したため、差分なしの DB 版を返しています。"
+                        today_diff_info = {"applied": False, "status": "failed", "note": msg}
+                        notes.append(msg)
+                    else:
+                        merged_list: list[Race] = []
+                        diffs: dict[str, Any] = {}
+                        matched_count = 0
+                        unmatched_races: list[str] = []
+                        for r in races:
+                            jr = jra_map.get(r.race_id)
+                            if jr is None:
+                                merged_list.append(r)
+                                unmatched_races.append(r.race_id)
+                                continue
+                            src_kind, from_rid = cond_sources.get(r.race_id, ("", ""))
+                            merged_r, diff_sum = merge_today_diff(
+                                r,
+                                jr,
+                                track_condition_source=src_kind,
+                                track_condition_from_race=from_rid,
+                            )
+                            merged_list.append(merged_r)
+                            diffs[r.race_id] = diff_sum
+                            matched_count += 1
+                        races = merged_list
+                        missing_cond_races = [r.race_id for r in races if not r.track_condition]
+                        obtained_cond_count = len(races) - len(missing_cond_races)
+                        if matched_count == 0:
+                            msg = "JRA サイトに対象レースの出馬表が見つからなかったため、差分なしの DB 版を返しています。"
+                            today_diff_info = {"applied": False, "status": "not_found", "note": msg}
+                            notes.append(msg)
+                        elif missing_cond_races or unmatched_races:
+                            msg = (
+                                f"JRA から当日差分を重ねましたが一部未取得があります"
+                                f"（馬場状態取得: {obtained_cond_count}/{len(races)}レース、"
+                                f"馬場未取得: {len(missing_cond_races)}レース）。"
+                                "未取得の馬場状態は空のままのため各レースの track_condition_status を確認してください。"
+                                "土台項目は DB の値です。"
+                            )
+                            today_diff_info = {
+                                "applied": True,
+                                "status": "partial",
+                                "track_condition_obtained": obtained_cond_count,
+                                "track_condition_missing": len(missing_cond_races),
+                                "missing_track_condition_races": missing_cond_races,
+                                "unmatched_races": unmatched_races,
+                                "diffs": diffs,
+                                "note": msg,
+                            }
+                            notes.append(msg)
+                        else:
+                            msg = "JRA から当日差分（馬体重・増減・馬場状態・取消/除外・騎手変更）を重ねました。土台項目は DB の値です。"
+                            today_diff_info = {
+                                "applied": True,
+                                "status": "applied",
+                                "track_condition_obtained": obtained_cond_count,
+                                "track_condition_missing": 0,
+                                "missing_track_condition_races": [],
+                                "diffs": diffs,
+                                "note": msg,
+                            }
+                            notes.append(msg)
+
+            race_dicts: list[dict[str, Any]] = []
+            for r in races:
+                rd = _race_summary(r, with_horses=True, with_past=with_past)
+                meta = res.race_meta.get(r.race_id)
+                if meta:
+                    if meta.get("data_created_date"):
+                        rd["data_created_date"] = meta["data_created_date"]
+                    if meta.get("data_kubun"):
+                        rd["data_kubun"] = meta["data_kubun"]
+                    if meta.get("weather"):
+                        rd["weather"] = meta["weather"]
+                race_dicts.append(rd)
+
+            out: dict[str, Any] = {
+                "date": d.isoformat(),
+                "source": "jv_db",
+                "in_db": True,
+                "data_created_date": res.data_created_date,
+                "data_kubun": list(res.data_kubun),
+                "races": race_dicts,
+                "note": " ".join(notes),
+            }
+            if today_diff_info is not None:
+                out["today_diff"] = today_diff_info
+            return out
+
+        # 既存経路（JRA / dummy）
         races = self.data.get_races(d, course)
         if race_number is not None:
             # レース番号を指定したときは近走成績などの詳細つき
             detailed = [self.data.get_race(r.race_id) for r in races if r.number == race_number]
             races = [r for r in detailed if r is not None]
+        race_dicts = []
+        for r in races:
+            rd = _race_summary(r, with_horses=True, with_past=with_past)
+            if with_past and effective_past > 0:
+                for hd in rd.get("horses", ()):
+                    if "past_races" in hd:
+                        hd["past_races"] = hd["past_races"][:effective_past]
+            race_dicts.append(rd)
         return {
             "date": d.isoformat(),
-            "races": [_race_summary(r, with_horses=True, with_past=race_number is not None) for r in races],
-            "note": "開催がない（または出馬表が未発表の）場合 races は空です。" if not races else "",
+            "source": chosen,
+            "races": race_dicts,
+            "note": "開催がない（または出馬表が未発表の）場合 races は空です。" if not race_dicts else "",
         }
 
     def get_odds(self, race_id: str, bet_type: str | None = None, limit: int = 100) -> dict[str, Any]:
@@ -187,6 +437,82 @@ class KeibaService:
             "available": True,
             "horses": [asdict(h) for h in insights.horses],
             "note": INSIGHTS_NOTE,
+        }
+
+    # ------------------------------------------------------------------ モデル予測・期待値
+
+    def get_model_predictions(self, race_id: str) -> dict[str, Any]:
+        """指定レースのモデル予測（勝率・複勝率・順位・欠損フラグ・モデル版数）を CSV から返す。"""
+        src = self.model_predictions or ModelPredictionSource(None)
+        return src.get_race_predictions(race_id)
+
+    def get_bet_ev(
+        self,
+        race_id: str,
+        bet_type: str,
+        horses: list[int],
+        odds: float | None = None,
+        odds_max: float | None = None,
+        scratched_horses: list[int] | None = None,
+        initial_field_size: int | None = None,
+    ) -> dict[str, Any]:
+        """モデル勝率から Plackett-Luce 近似で複勝・ワイドの的中確率・損益分岐オッズ・期待値を返す。"""
+        pred = self.get_model_predictions(race_id)
+        if not pred.get("available"):
+            return {
+                "race_id": pred["race_id"],
+                "available": False,
+                "reason": pred.get("reason", "unavailable"),
+                "infer_command_hint": pred.get("infer_command_hint", ""),
+                "note": pred.get("note", "モデル予測を取得できませんでした。"),
+            }
+
+        by_num = {h["number"]: h for h in pred["horses"] if h.get("number") is not None}
+        win_probs = {num: h["p_win"] for num, h in by_num.items()}
+
+        ev = evaluate_bet_ev(
+            win_probs=win_probs,
+            bet_type=bet_type,
+            horses=horses,
+            odds=odds,
+            odds_max=odds_max,
+            scratched_horses=scratched_horses,
+            initial_field_size=initial_field_size,
+        )
+        if ev.get("payout_field_size_source") == "win_probs_total":
+            ev["payout_field_size_source"] = "csv_total_horses"
+
+        selected = [
+            {
+                "number": num,
+                "name": by_num[num]["name"],
+                "p_win": by_num[num]["p_win"],
+                "p_place": by_num[num]["p_place"],
+                "rank_win": by_num[num]["rank_win"],
+                "rank_place": by_num[num]["rank_place"],
+            }
+            for num in ev["horses"]
+            if num in by_num
+        ]
+
+        notes = [ev["note"]]
+        if pred.get("bataiju_missing"):
+            notes.append(
+                f"予測CSVは馬体重欠損あり（{pred.get('bataiju_missing_count')}/{pred.get('horse_count')}頭）。"
+            )
+        if pred.get("baba_missing"):
+            notes.append("予測CSVは馬場状態欠損あり。")
+
+        return {
+            "race_id": pred["race_id"],
+            "available": True,
+            "model_version": pred.get("model_version", "unknown"),
+            "csv_shusso_tosu": pred.get("shusso_tosu"),
+            "bataiju_missing": pred.get("bataiju_missing", False),
+            "baba_missing": pred.get("baba_missing", False),
+            **ev,
+            "selected_horses": selected,
+            "note": " ".join(notes),
         }
 
     # ------------------------------------------------------------------ 投票
@@ -610,6 +936,12 @@ def build_voter(config: AppConfig) -> Voter:
     raise ValueError(f"config.toml: voter.mode '{config.voter_mode}' は不明です")
 
 
+def build_jv_db_reader(config: AppConfig) -> JvDbReader | None:
+    if not config.jv_db.enabled:
+        return None
+    return JvDbReader(config.jv_db)
+
+
 def build_service(config: AppConfig | None = None) -> KeibaService:
     config = config or load_config()
     return KeibaService(
@@ -618,13 +950,18 @@ def build_service(config: AppConfig | None = None) -> KeibaService:
         voter=build_voter(config),
         db=Database(config.db_path),
         supplement=FileSupplementSource(config.insights_dir),
+        jv_db=build_jv_db_reader(config),
+        model_predictions=ModelPredictionSource(
+            config.model.predictions_dir,
+            infer_command_hint=config.model.infer_command_hint,
+        ),
     )
 
 
 INSTRUCTIONS = f"""競馬の買い目を決めて投票する MCP サーバです（現在はドライラン：実際の購入は行われません）。
-データは JRA 公式サイトから取得します（取得元に負荷をかけないよう、サーバ側で間隔制限とキャッシュをしています。同じ情報を何度も取り直さないでください）。
-手順: get_race_card で出馬表 → get_odds でオッズ →（重賞なら）get_race_insights で追い切り・厩舎コメント → place_bet で投票（note に理由を書く）→ レース後に get_race_result または settle_pending_bets で結果取得・精算 → get_stats で成績を振り返る。
-出馬表は開催週（通常は木〜金曜に発表）の分だけ取得できます。
+出馬表（get_race_card）は DB（JV-Data）有効時は既定で DB から過去分も含め取得します（未登録日は JRA へ自動フォールバックしません）。開催当日の最新差分（馬場状態・馬体重・取消/除外・騎手変更）を重ねるときは today_diff=true を指定してください。オッズ・結果・JRA 直接取得は JRA 公式サイトから取得します（取得元に負荷をかけないよう、サーバ側で間隔制限とキャッシュをしています。同じ情報を何度も取り直さないでください）。
+モデル分析: get_model_predictions で保存済み予測 CSV の勝率（p_win）・複勝率（p_place。未校正のため額面どおり読まないこと）を参照でき、get_bet_ev で p_win 由来の Plackett-Luce 近似による複勝・ワイドの的中確率・損益分岐オッズ・期待値を計算できます。
+手順: get_race_card で出馬表 → 必要に応じて get_model_predictions / get_bet_ev /（重賞なら）get_race_insights → get_odds でオッズ → place_bet で投票（note に理由を書く）→ レース後に get_race_result または settle_pending_bets で結果取得・精算 → get_stats で成績を振り返る。
 race_id の形式: YYYYMMDD-競馬場コード-R番号（例: 20261101-TOKYO-11）。
 券種: {BET_TYPE_HELP}。
 投票はサーバ側のガード層（上限額・停止条件・重複など）で検証され、拒否されたら理由が返ります。"""
@@ -639,6 +976,9 @@ def create_server(service: KeibaService) -> MCPServer:
         def wrapper(*args, **kwargs):
             try:
                 return fn(*args, **kwargs)
+            except JvDbConnectionError as e:
+                logger.exception("jv_db connection failed")
+                raise ValueError(f"JV-Data DB への接続に失敗しました: {e}") from None
             except FetchError:
                 logger.exception("fetch failed")
                 raise ValueError("JRA サイトからの取得に失敗しました。しばらく時間をおいてから再度試してください。") from None
@@ -646,15 +986,82 @@ def create_server(service: KeibaService) -> MCPServer:
         return wrapper
 
     @mcp.tool()
-    def get_race_card(date: str, course: str | None = None, race_number: int | None = None) -> dict[str, Any]:
+    def get_race_card(
+        date: str,
+        course: str | None = None,
+        race_number: int | None = None,
+        past_count: int | None = None,
+        source: str | None = None,
+        today_diff: bool = False,
+    ) -> dict[str, Any]:
         """指定日の出馬表（レース一覧と出走馬）を返す。race_number を指定すると近走成績・血統などの詳細つき。
+
+        DB リーダー（data.jv_db）が有効な場合は既定で自宅サーバの JV-Data（PostgreSQL）から返す。
+        DB に無い開催日は勝手に JRA へフォールバックせず、DB に無い旨と配信見込みを返す。
 
         Args:
             date: 開催日（YYYY-MM-DD）
-            course: 競馬場で絞り込む（例: TOKYO / 東京）。省略時は全場
+            course: 競馬場で絞り込む（例: TOKYO / 東京 / HANSHIN / 阪神）。省略時は全場
             race_number: レース番号（1〜12）。指定すると詳細版（例: 11 でメインレース）
+            past_count: 近走成績の取得件数。省略時は race_number 指定ありで 4 件・なしで 0 件。0 で近走なし、1 以上で件数指定、-1 で全走
+            source: 取得元を明示指定（"jv_db" / "jra"）。省略時は設定に従う（DB 有効なら jv_db）
+            today_diff: True のとき、開催当日に限り JRA から馬体重・増減・馬場状態・取消/除外・騎手変更だけを重ねる（過去日はスキップ）
         """
-        return guarded(service.get_race_card)(date, course, race_number)
+        return guarded(service.get_race_card)(
+            date,
+            course,
+            race_number,
+            past_count=past_count,
+            source=source,
+            today_diff=today_diff,
+        )
+
+    @mcp.tool()
+    def get_model_predictions(race_id: str) -> dict[str, Any]:
+        """指定レースの予測モデル出力（各馬の勝率・複勝率・順位・馬体重/馬場欠損フラグ・モデル版数）を返す。
+
+        保存済みの予測 CSV を読むだけで、推論の自動実行は行わない。予測が無い日は無い旨と推論コマンドの案内を返す。
+        p_place は未校正のため額面どおり読まず、期待値評価には p_win 由来の get_bet_ev を使うこと。
+
+        Args:
+            race_id: 例 20261220-HANSHIN-11
+        """
+        return service.get_model_predictions(race_id)
+
+    @mcp.tool()
+    def get_bet_ev(
+        race_id: str,
+        bet_type: str,
+        horses: list[int],
+        odds: float | None = None,
+        odds_max: float | None = None,
+        scratched_horses: list[int] | None = None,
+        initial_field_size: int | None = None,
+    ) -> dict[str, Any]:
+        """モデル勝率（p_win）から Plackett-Luce 近似で複勝・ワイドの的中確率・損益分岐オッズ・期待値を計算する。
+
+        払戻頭数・発売有無は JRA ルールに従い発売開始時頭数で判定する（未指定時は予測 CSV の取消除外前総頭数を
+        発売開始時頭数とみなす。発売開始前の取消がある場合は initial_field_size を明示指定すること）。
+        確率計算自体は取消・除外を除いた実出走馬のみで行う。
+
+        Args:
+            race_id: 例 20261220-HANSHIN-11
+            bet_type: 券種（place / 複勝、または wide / ワイド）
+            horses: 馬番の配列（複勝は 1 頭、ワイドは異なる 2 頭）
+            odds: 任意のオッズ（複勝・ワイドの幅オッズの下限または単一オッズ）。指定すると期待値（確率×オッズ）を返す
+            odds_max: 任意の上限オッズ（odds と併用して幅オッズの期待値レンジを計算）
+            scratched_horses: 予測 CSV 生成後に取消・除外となった馬番の配列（任意。除外して再正規化する）
+            initial_field_size: 発売開始時の頭数（任意。払戻頭数・発売有無の判定に使う。未指定時は予測 CSV の総頭数）
+        """
+        return service.get_bet_ev(
+            race_id,
+            bet_type,
+            horses,
+            odds=odds,
+            odds_max=odds_max,
+            scratched_horses=scratched_horses,
+            initial_field_size=initial_field_size,
+        )
 
     @mcp.tool()
     def get_odds(race_id: str, bet_type: str | None = None, limit: int = 100) -> dict[str, Any]:
@@ -750,7 +1157,15 @@ def create_server(service: KeibaService) -> MCPServer:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
-    create_server(build_service()).run("stdio")
+    service = build_service()
+    if service.jv_db is not None:
+        # 常駐 serve の初回 DB レイテンシを抑えるためバックグラウンドで事前接続する（失敗しても落とさない）
+        service.jv_db.start_prewarm()
+    try:
+        create_server(service).run("stdio")
+    finally:
+        if service.jv_db is not None:
+            service.jv_db.close()
 
 
 if __name__ == "__main__":

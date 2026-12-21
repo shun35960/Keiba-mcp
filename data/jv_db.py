@@ -937,12 +937,35 @@ class JvDbReader:
             )
         return parsed
 
+    def _read_local_env(self) -> dict[str, str]:
+        path = self.config.local_env_path
+        if path is None:
+            raise JvDbConnectionError("data.jv_db.local_env_path が設定されていません。")
+        if not path.is_file():
+            raise JvDbConnectionError("data.jv_db.local_env_path で指定されたローカル .env ファイルが見つかりません。")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as e:
+            raise JvDbConnectionError(f"ローカル .env ファイルの読み取りに失敗しました: {type(e).__name__}") from e
+        parsed = _parse_dotenv(text)
+        missing = [k for k in ("POSTGRES_USER", "POSTGRES_DB", "POSTGRES_PASSWORD") if not parsed.get(k)]
+        if missing:
+            raise JvDbConnectionError(
+                f"ローカル .env に必要な接続項目が不足しています: {', '.join(missing)}"
+            )
+        return parsed
+
+    def _load_env(self) -> dict[str, str]:
+        if self.config.local_env_path is not None:
+            return self._read_local_env()
+        return self._fetch_remote_env()
+
     def _open_connection(self) -> Any:
         if self._connect_fn is not None:
             return self._connect_fn()
 
         self._ensure_tunnel()
-        creds = self._fetch_remote_env()
+        creds = self._load_env()
 
         try:
             import psycopg  # 遅延 import（DB 有効時のみ必要）

@@ -325,7 +325,8 @@ def parse_race_cards(html: str) -> list[ParsedRace]:
     soup = _soup(html)
     races: list[ParsedRace] = []
     for header in soup.select("div.race_header"):
-        table = header.find_parent("table")
+        # 見出しが表の caption の中にある版と、表の直前に独立して置かれている版（2026-12 の1レース詳細版）がある
+        table = header.find_parent("table") or header.find_next("table")
         if table is None:
             continue
         race = _parse_header(header)

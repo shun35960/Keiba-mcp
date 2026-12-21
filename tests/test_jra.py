@@ -97,6 +97,18 @@ def test_parse_detailed_card():
     assert [(x.number, x.scratched) for x in r.horses] == [(1, False), (2, False), (3, False), (4, True)]
 
 
+def test_parse_detailed_card_with_header_outside_table():
+    # 1レース詳細版で、見出し（race_header）が表の caption ではなく表の直前に置かれている版
+    html = fixture("dde_tokyo_11.html")
+    head, rest = html.split('<table class="basic"><caption>', 1)
+    header, table_body = rest.split("</caption>", 1)
+    html = head + header + '<table class="basic"><caption>出馬表</caption>' + table_body
+    assert P._soup(html).select_one("div.race_header").find_parent("table") is None
+    (r,) = P.parse_race_cards(html)
+    assert (r.number, r.date, r.name) == (11, date(2026, 11, 7), "架空ステークス")
+    assert [(x.number, x.scratched) for x in r.horses] == [(1, False), (2, False), (3, False), (4, True)]
+
+
 def test_parse_win_place_odds():
     odds = P.parse_win_place_odds(fixture("odds151_11.html"))
     assert odds[BetType.WIN] == {"1": 3.0, "2": 4.2, "3": 1234.5}
